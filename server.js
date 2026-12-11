@@ -1,28 +1,93 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const db = require('./db');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-const DB_FILE = path.join(__dirname, 'db.json');
-
-function loadDb() {
-  if (!fs.existsSync(DB_FILE)) {
-    return { devices: {}, sessions: {}, logs: [] };
-  }
-  return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-}
-
-function saveDb(db) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
-}
+const TEACHER_PIN = process.env.TEACHER_PIN || '2026';
+const AUTH_SECRET = process.env.AUTH_SECRET || 'attendlock_teacher_secret_2026';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 
 function computeHmac(secret, message) {
   return crypto.createHmac('sha256', secret).update(message).digest('hex').slice(0, 16);
+}
+
+function generateEnrollmentCode() {
+  const bytes = crypto.randomBytes(6);
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return out;
+}
+
+function signTeacherToken(facultyId = 'FAC01') {
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const payload = Buffer.from(JSON.stringify({ facultyId, exp }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return { token: `${payload}.${sig}`, expiresAtMs: exp };
+}
+
+function verifyTeacherToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!parsed.exp || Number(parsed.exp) <= Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader) {
+  const cookies = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function extractTeacherToken(req) {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies.teacher_token || null;
+}
+
+function requireTeacherAuth(req, res, next) {
+  const token = extractTeacherToken(req);
+  const claims = verifyTeacherToken(token);
+  if (!claims) {
+    return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Valid teacher token required.' });
+  }
+  req.teacher = claims;
+  next();
 }
 
 function haversineMeters(lat1, lon1, lat2, lon2) {
@@ -35,208 +100,6 @@ function haversineMeters(lat1, lon1, lat2, lon2) {
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
-
-app.get("/", (req, res) => res.redirect("/dashboard"));
-
-app.get('/health', (req, res) => res.json({ status: 'OK', serverTimeMs: Date.now() }));
-
-// 1. One-time hardware public key binding per student roll number
-app.post('/api/device/register', (req, res) => {
-  const { studentId, publicKeyBase64 } = req.body;
-  if (!studentId || !publicKeyBase64) {
-    return res.status(400).json({ error: 'studentId and publicKeyBase64 required' });
-  }
-
-  const db = loadDb();
-  const normalizedId = studentId.trim().toUpperCase();
-
-  if (db.devices[normalizedId] && db.devices[normalizedId].publicKeyBase64 !== publicKeyBase64) {
-    return res.status(409).json({
-      error: 'DEVICE_ALREADY_BOUND',
-      message: 'This roll number is already locked to another physical phone.'
-    });
-  }
-
-  db.devices[normalizedId] = {
-    publicKeyBase64,
-    boundAt: new Date().toISOString()
-  };
-  saveDb(db);
-  res.json({ status: 'BOUND', studentId: normalizedId });
-});
-
-// 2. Teacher starts a class session (returns secret so teacher phone can run 100% offline)
-app.post('/api/session/start', (req, res) => {
-  const { courseCode, facultyId, roomLat, roomLng } = req.body;
-  const db = loadDb();
-
-  const sessionId = `${(courseCode || 'CS101').trim().toUpperCase()}_${Date.now()}`;
-  const sessionSecret = crypto.randomBytes(24).toString('hex');
-
-  db.sessions[sessionId] = {
-    sessionId,
-    courseCode: courseCode || 'CS101',
-    facultyId: facultyId || 'FAC01',
-    sessionSecret,
-    roomLat: Number(roomLat) || 0,
-    roomLng: Number(roomLng) || 0,
-    startedAtMs: Date.now(),
-    active: true
-  };
-  saveDb(db);
-
-  res.json(db.sessions[sessionId]);
-});
-
-// 3. Batch sync endpoint for both live scans and delayed offline scans
-app.post('/api/attendance/sync', (req, res) => {
-  const { scans } = req.body;
-  if (!Array.isArray(scans)) {
-    return res.status(400).json({ error: 'scans array required' });
-  }
-
-  const db = loadDb();
-  const results = [];
-
-  for (const scan of scans) {
-    const {
-      localId,
-      studentId,
-      sessionId,
-      timeSlot,
-      nonce,
-      qrHmac,
-      bleToken,
-      bleRssi,
-      scanTimestampMs,
-      latitude,
-      longitude,
-      signatureBase64,
-      isOfflineSync
-    } = scan;
-
-    const normalizedStudent = (studentId || '').trim().toUpperCase();
-    const device = db.devices[normalizedStudent];
-    const session = db.sessions[sessionId];
-
-    if (!device) {
-      results.push({ localId, status: 'REJECTED', reason: 'UNREGISTERED_DEVICE' });
-      continue;
-    }
-    if (!session) {
-      results.push({ localId, status: 'REJECTED', reason: 'INVALID_SESSION' });
-      continue;
-    }
-
-    const alreadyMarked = db.logs.some(
-      (l) => l.sessionId === sessionId && l.studentId === normalizedStudent
-    );
-    if (alreadyMarked) {
-      results.push({ localId, status: 'VERIFIED', reason: 'ALREADY_RECORDED' });
-      continue;
-    }
-
-    const expectedQrHmac = computeHmac(session.sessionSecret, `QR:${sessionId}:${timeSlot}:${nonce}`);
-    if (qrHmac !== expectedQrHmac) {
-      results.push({ localId, status: 'REJECTED', reason: 'FORGED_QR_TOKEN' });
-      continue;
-    }
-
-    const serverSlot = Math.floor(Date.now() / 10000);
-    const maxDriftSlots = isOfflineSync ? 3 : 1;
-    if (!isOfflineSync && Math.abs(serverSlot - Number(timeSlot)) > maxDriftSlots) {
-      results.push({ localId, status: 'REJECTED', reason: 'EXPIRED_QR_SCREENSHOT' });
-      continue;
-    }
-
-    const canonical = [
-      normalizedStudent,
-      sessionId,
-      timeSlot,
-      nonce,
-      qrHmac,
-      bleToken || 'NONE',
-      bleRssi ?? -999,
-      scanTimestampMs,
-      latitude,
-      longitude
-    ].join('|');
-
-    let isSigValid = false;
-    try {
-      const pubKeyObj = crypto.createPublicKey({
-        key: Buffer.from(device.publicKeyBase64, 'base64'),
-        format: 'der',
-        type: 'spki'
-      });
-      isSigValid = crypto.verify(
-        'sha256',
-        Buffer.from(canonical, 'utf8'),
-        pubKeyObj,
-        Buffer.from(signatureBase64, 'base64')
-      );
-    } catch (e) {
-      isSigValid = false;
-    }
-
-    if (!isSigValid) {
-      results.push({ localId, status: 'REJECTED', reason: 'HARDWARE_SIGNATURE_MISMATCH' });
-      continue;
-    }
-
-    const flags = [];
-    const expectedBleToken = computeHmac(session.sessionSecret, `BLE:${sessionId}:${timeSlot}`);
-    const prevBleToken = computeHmac(session.sessionSecret, `BLE:${sessionId}:${Number(timeSlot) - 1}`);
-    const bleVerified = Boolean(
-      bleToken && (bleToken === expectedBleToken || bleToken === prevBleToken)
-    );
-
-    if (!bleVerified) {
-      flags.push('NO_BLE_BEACON');
-    }
-
-    if (session.roomLat !== 0 && Number(latitude) !== 0) {
-      const dist = haversineMeters(
-        session.roomLat,
-        session.roomLng,
-        Number(latitude),
-        Number(longitude)
-      );
-      if (dist > 120) {
-        flags.push(`OUTSIDE_GEOFENCE_${Math.round(dist)}M`);
-      }
-    }
-
-    const status = flags.length === 0 ? 'VERIFIED' : 'FLAGGED';
-    db.logs.push({
-      sessionId,
-      studentId: normalizedStudent,
-      scanTimestampMs,
-      bleVerified,
-      bleRssi: bleRssi ?? null,
-      isOfflineSync: Boolean(isOfflineSync),
-      status,
-      flags,
-      syncedAt: new Date().toISOString()
-    });
-
-    results.push({
-      localId,
-      status,
-      reason: flags.length ? flags.join(', ') : 'ALL_CHECKS_PASSED'
-    });
-  }
-
-  saveDb(db);
-  res.json({ results });
-});
-
-// 4. Teacher live & post-sync attendance roster
-app.get('/api/session/:sessionId/roster', (req, res) => {
-  const db = loadDb();
-  const records = db.logs.filter((l) => l.sessionId === req.params.sessionId);
-  res.json({ sessionId: req.params.sessionId, count: records.length, records });
-});
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -252,110 +115,653 @@ function csvCell(value) {
   return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 
-// 5. CSV export for any session
-app.get('/api/session/:id/csv', (req, res) => {
-  const db = loadDb();
-  const sessionId = req.params.id;
-  const records = db.logs.filter((l) => l.sessionId === sessionId);
+app.get('/', (req, res) => res.redirect('/dashboard'));
 
-  const lines = ['rollNumber,timestamp,status,bleVerified'];
-  for (const r of records) {
-    const ts = r.scanTimestampMs
-      ? new Date(Number(r.scanTimestampMs)).toISOString()
-      : (r.syncedAt || '');
-    lines.push([
-      csvCell(r.studentId),
-      csvCell(ts),
-      csvCell(r.status),
-      csvCell(Boolean(r.bleVerified))
-    ].join(','));
+app.get('/health', async (req, res) => {
+  try {
+    await db.query('SELECT 1');
+    res.json({ status: 'OK', db: 'connected', serverTimeMs: Date.now() });
+  } catch (err) {
+    res.status(500).json({ status: 'ERROR', error: err.message, serverTimeMs: Date.now() });
   }
-
-  const safeFilename = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="attendance_${safeFilename}.csv"`);
-  res.send(lines.join('\n') + '\n');
 });
 
-// 6. Live mobile-responsive web dashboard
-app.get('/dashboard', (req, res) => {
-  const db = loadDb();
-  const sessions = Object.values(db.sessions || {}).sort(
-    (a, b) => (b.startedAtMs || 0) - (a.startedAtMs || 0)
+// Teacher PIN Auth
+app.post('/api/teacher/login', (req, res) => {
+  const { pin, facultyId } = req.body || {};
+  if (String(pin || '').trim() !== TEACHER_PIN) {
+    return res.status(401).json({ error: 'INVALID_PIN' });
+  }
+  const { token, expiresAtMs } = signTeacherToken((facultyId || 'FAC01').trim() || 'FAC01');
+  res.setHeader(
+    'Set-Cookie',
+    `teacher_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`
   );
+  res.json({ token, expiresAtMs });
+});
 
-  const sessionCards = sessions.map((session) => {
-    const records = db.logs
-      .filter((l) => l.sessionId === session.sessionId)
-      .slice()
-      .reverse();
-    const bleCount = records.filter((r) => r.bleVerified).length;
-    const csvUrl = `/api/session/${encodeURIComponent(session.sessionId)}/csv`;
+app.post('/api/teacher/logout', (req, res) => {
+  res.setHeader(
+    'Set-Cookie',
+    'teacher_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'
+  );
+  res.json({ ok: true });
+});
 
-    const rowsHtml = records.length
-      ? records.map((r) => {
-          const ts = r.scanTimestampMs
-            ? new Date(Number(r.scanTimestampMs)).toLocaleString()
-            : (r.syncedAt || '-');
-          const statusClass = r.status === 'VERIFIED' ? 'badge-green' : 'badge-amber';
-          const bleLabel = r.bleVerified ? 'BLE VERIFIED' : 'QR ONLY';
-          const bleClass = r.bleVerified ? 'badge-blue' : 'badge-slate';
-          const flagsText = Array.isArray(r.flags) && r.flags.length
-            ? ` (${escapeHtml(r.flags.join(', '))})`
-            : '';
+// Admin: Generate one-time 6-character enrollment codes
+app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
+  try {
+    const raw = req.body?.rollNos;
+    const list = Array.isArray(raw)
+      ? raw
+      : String(raw || '').split(/[\s,;]+/);
+    const rollNos = [...new Set(list.map((r) => String(r || '').trim().toUpperCase()).filter(Boolean))];
 
-          return `
-            <tr>
-              <td><strong>${escapeHtml(r.studentId)}</strong></td>
-              <td>${escapeHtml(ts)}</td>
-              <td><span class="badge ${statusClass}">${escapeHtml(r.status)}</span>${flagsText}</td>
-              <td><span class="badge ${bleClass}">${bleLabel}</span></td>
-            </tr>`;
-        }).join('')
-      : `<tr><td colspan="4" class="empty">No attendance scans yet for this session.</td></tr>`;
+    if (rollNos.length === 0) {
+      return res.status(400).json({ error: 'ROLL_NOS_REQUIRED' });
+    }
 
-    return `
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <h2>${escapeHtml(session.courseCode || 'Session')} <span class="muted">(${escapeHtml(session.sessionId)})</span></h2>
-            <p class="meta">Faculty: ${escapeHtml(session.facultyId || 'FAC01')} • Started: ${escapeHtml(new Date(session.startedAtMs || Date.now()).toLocaleString())}</p>
-          </div>
-          <a class="btn" href="${csvUrl}">Download CSV</a>
-        </div>
-        <div class="stats">
-          <div class="stat"><span>Present</span><strong>${records.length}</strong></div>
-          <div class="stat"><span>BLE Verified</span><strong>${bleCount}</strong></div>
-          <div class="stat"><span>QR Only</span><strong>${records.length - bleCount}</strong></div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Roll Number</th>
-                <th>Timestamp</th>
-                <th>Status</th>
-                <th>BLE</th>
-              </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-          </table>
-        </div>
-      </section>`;
-  }).join('');
+    const now = Date.now();
+    const codes = [];
 
-  const html = `<!DOCTYPE html>
+    for (const rollNo of rollNos) {
+      let code = generateEnrollmentCode();
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          await db.query(
+            `INSERT INTO enrollment_codes (code, roll_no, created_at)
+             VALUES ($1, $2, $3)`,
+            [code, rollNo, now]
+          );
+          codes.push({ rollNo, code });
+          break;
+        } catch (err) {
+          if (err.code === '23505') {
+            code = generateEnrollmentCode();
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
+    res.json({ codes });
+  } catch (err) {
+    console.error('Generate codes error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+// Admin: Reset/rebind a student's device and issue a fresh 6-character code
+app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
+  try {
+    const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
+    if (!rollNo) {
+      return res.status(400).json({ error: 'ROLL_NO_REQUIRED' });
+    }
+
+    const existing = await db.query(
+      'SELECT android_id FROM students WHERE roll_no = $1',
+      [rollNo]
+    );
+    const oldAndroidId = existing.rows[0]?.android_id || null;
+
+    await db.query('DELETE FROM students WHERE roll_no = $1', [rollNo]);
+
+    const now = Date.now();
+    await db.query(
+      `INSERT INTO rebind_audit_log (roll_no, action, old_android_id, reason, created_at)
+       VALUES ($1, 'RESET_DEVICE', $2, $3, $4)`,
+      [rollNo, oldAndroidId, req.body?.reason || 'Teacher dashboard reset', now]
+    );
+
+    let code = generateEnrollmentCode();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await db.query(
+          `INSERT INTO enrollment_codes (code, roll_no, created_at)
+           VALUES ($1, $2, $3)`,
+          [code, rollNo, now]
+        );
+        break;
+      } catch (err) {
+        if (err.code === '23505') {
+          code = generateEnrollmentCode();
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    res.json({ rollNo, code });
+  } catch (err) {
+    console.error('Rebind error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+// 1. One-time hardware public key binding per student roll number (requires enrollmentCode + androidId)
+app.post('/api/device/register', async (req, res) => {
+  try {
+    const { studentId, publicKeyBase64, publicKeyPem, enrollmentCode, androidId, deviceModel } = req.body || {};
+    const pubKey = publicKeyBase64 || publicKeyPem;
+    const normalizedId = String(studentId || '').trim().toUpperCase();
+    const normalizedCode = String(enrollmentCode || '').trim().toUpperCase();
+    const cleanAndroidId = String(androidId || '').trim();
+
+    if (!normalizedId || !pubKey || !normalizedCode || !cleanAndroidId) {
+      return res.status(400).json({
+        error: 'MISSING_FIELDS',
+        message: 'studentId, publicKeyPem/publicKeyBase64, enrollmentCode, and androidId are required.'
+      });
+    }
+
+    const existingRoll = await db.query(
+      'SELECT roll_no FROM students WHERE roll_no = $1',
+      [normalizedId]
+    );
+    if (existingRoll.rows.length > 0) {
+      return res.status(409).json({
+        error: 'ROLL_ALREADY_BOUND',
+        message: 'This roll number is already bound to a physical device.'
+      });
+    }
+
+    const existingDevice = await db.query(
+      'SELECT roll_no FROM students WHERE android_id = $1',
+      [cleanAndroidId]
+    );
+    if (existingDevice.rows.length > 0) {
+      return res.status(409).json({
+        error: 'DEVICE_ALREADY_USED',
+        message: 'This physical phone is already bound to another roll number.'
+      });
+    }
+
+    const codeRes = await db.query(
+      `SELECT code FROM enrollment_codes
+       WHERE code = $1 AND roll_no = $2 AND used_at IS NULL`,
+      [normalizedCode, normalizedId]
+    );
+    if (codeRes.rows.length === 0) {
+      return res.status(403).json({
+        error: 'INVALID_OR_USED_CODE',
+        message: 'Invalid or already used enrollment code for this roll number.'
+      });
+    }
+
+    const now = Date.now();
+    await db.query(
+      `UPDATE enrollment_codes
+       SET used_at = $1, used_by_android_id = $2
+       WHERE code = $3`,
+      [now, cleanAndroidId, normalizedCode]
+    );
+
+    await db.query(
+      `INSERT INTO students (roll_no, public_key_pem, device_model, android_id, status, registered_at)
+       VALUES ($1, $2, $3, $4, 'ACTIVE', $5)`,
+      [normalizedId, pubKey, deviceModel || null, cleanAndroidId, now]
+    );
+
+    res.json({ status: 'BOUND', studentId: normalizedId });
+  } catch (err) {
+    console.error('Register error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+// 2. Teacher starts a class session (protected)
+app.post('/api/session/start', requireTeacherAuth, async (req, res) => {
+  try {
+    const { courseCode, facultyId, roomLat, roomLng, mode } = req.body;
+    const cleanCourse = (courseCode || 'CS101').trim().toUpperCase();
+    const cleanFaculty = facultyId || req.teacher?.facultyId || 'FAC01';
+    const cleanLat = Number(roomLat) || 0;
+    const cleanLng = Number(roomLng) || 0;
+    const cleanMode = mode || 'mobile';
+    const createdAt = Date.now();
+    const sessionId = `${cleanCourse}_${createdAt}`;
+    const sessionSecret = crypto.randomBytes(24).toString('hex');
+
+    await db.query(
+      `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng)
+       VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8)`,
+      [sessionId, cleanCourse, sessionSecret, cleanMode, createdAt, cleanFaculty, cleanLat, cleanLng]
+    );
+
+    res.json({
+      sessionId,
+      courseCode: cleanCourse,
+      facultyId: cleanFaculty,
+      sessionSecret,
+      roomLat: cleanLat,
+      roomLng: cleanLng,
+      startedAtMs: createdAt,
+      active: true
+    });
+  } catch (err) {
+    console.error('Start session error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+// 3. Batch sync endpoint for both live scans and delayed offline scans (public for student devices)
+app.post('/api/attendance/sync', async (req, res) => {
+  const { scans } = req.body;
+  if (!Array.isArray(scans)) {
+    return res.status(400).json({ error: 'scans array required' });
+  }
+
+  try {
+    const results = [];
+
+    for (const scan of scans) {
+      const {
+        localId,
+        studentId,
+        sessionId,
+        timeSlot,
+        nonce,
+        qrHmac,
+        bleToken,
+        bleRssi,
+        scanTimestampMs,
+        latitude,
+        longitude,
+        signatureBase64,
+        isOfflineSync
+      } = scan;
+
+      const normalizedStudent = (studentId || '').trim().toUpperCase();
+
+      const deviceRes = await db.query(
+        'SELECT roll_no, public_key_pem FROM students WHERE roll_no = $1',
+        [normalizedStudent]
+      );
+      const device = deviceRes.rows[0];
+
+      const sessionRes = await db.query(
+        'SELECT session_id, secret_hex, room_lat, room_lng FROM sessions WHERE session_id = $1',
+        [sessionId]
+      );
+      const session = sessionRes.rows[0];
+
+      if (!device) {
+        results.push({ localId, status: 'REJECTED', reason: 'UNREGISTERED_DEVICE' });
+        continue;
+      }
+      if (!session) {
+        results.push({ localId, status: 'REJECTED', reason: 'INVALID_SESSION' });
+        continue;
+      }
+
+      const expectedQrHmac = computeHmac(session.secret_hex, `QR:${sessionId}:${timeSlot}:${nonce}`);
+      if (qrHmac !== expectedQrHmac) {
+        results.push({ localId, status: 'REJECTED', reason: 'FORGED_QR_TOKEN' });
+        continue;
+      }
+
+      const serverSlot = Math.floor(Date.now() / 10000);
+      const maxDriftSlots = isOfflineSync ? 3 : 1;
+      if (!isOfflineSync && Math.abs(serverSlot - Number(timeSlot)) > maxDriftSlots) {
+        results.push({ localId, status: 'REJECTED', reason: 'EXPIRED_QR_SCREENSHOT' });
+        continue;
+      }
+
+      const canonical = [
+        normalizedStudent,
+        sessionId,
+        timeSlot,
+        nonce,
+        qrHmac,
+        bleToken || 'NONE',
+        bleRssi ?? -999,
+        scanTimestampMs,
+        latitude,
+        longitude
+      ].join('|');
+
+      let isSigValid = false;
+      try {
+        const pubKeyObj = crypto.createPublicKey({
+          key: Buffer.from(device.public_key_pem, 'base64'),
+          format: 'der',
+          type: 'spki'
+        });
+        isSigValid = crypto.verify(
+          'sha256',
+          Buffer.from(canonical, 'utf8'),
+          pubKeyObj,
+          Buffer.from(signatureBase64, 'base64')
+        );
+      } catch (e) {
+        isSigValid = false;
+      }
+
+      if (!isSigValid) {
+        results.push({ localId, status: 'REJECTED', reason: 'HARDWARE_SIGNATURE_MISMATCH' });
+        continue;
+      }
+
+      const flags = [];
+      const expectedBleToken = computeHmac(session.secret_hex, `BLE:${sessionId}:${timeSlot}`);
+      const prevBleToken = computeHmac(session.secret_hex, `BLE:${sessionId}:${Number(timeSlot) - 1}`);
+      const bleVerified = Boolean(
+        bleToken && (bleToken === expectedBleToken || bleToken === prevBleToken)
+      );
+
+      if (!bleVerified) {
+        flags.push('NO_BLE_BEACON');
+      }
+
+      const roomLat = Number(session.room_lat) || 0;
+      const roomLng = Number(session.room_lng) || 0;
+      if (roomLat !== 0 && Number(latitude) !== 0) {
+        const dist = haversineMeters(
+          roomLat,
+          roomLng,
+          Number(latitude),
+          Number(longitude)
+        );
+        if (dist > 120) {
+          flags.push(`OUTSIDE_GEOFENCE_${Math.round(dist)}M`);
+        }
+      }
+
+      const status = flags.length === 0 ? 'VERIFIED' : 'FLAGGED';
+      const flagReason = flags.length ? flags.join(', ') : null;
+      const scanTs = Number(scanTimestampMs) || Date.now();
+      const syncedAtMs = Date.now();
+      const syncDelayMs = Math.max(0, syncedAtMs - scanTs);
+      const slotUsed = Number(timeSlot) || 0;
+      const signatureHex = Buffer.from(signatureBase64 || '', 'base64').toString('hex');
+
+      try {
+        await db.query(
+          `INSERT INTO attendance_records (
+             session_id, roll_no, slot_used, scan_timestamp_ms, synced_at_ms,
+             sync_delay_ms, ble_verified, trust_tier, flag_reason, signature_hex,
+             ble_rssi, is_offline_sync
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [
+            sessionId,
+            normalizedStudent,
+            slotUsed,
+            scanTs,
+            syncedAtMs,
+            syncDelayMs,
+            bleVerified,
+            status,
+            flagReason,
+            signatureHex,
+            bleRssi ?? null,
+            Boolean(isOfflineSync)
+          ]
+        );
+
+        results.push({
+          localId,
+          status,
+          reason: flagReason || 'ALL_CHECKS_PASSED'
+        });
+      } catch (insertErr) {
+        if (insertErr.code === '23505') {
+          results.push({
+            localId,
+            status: 'ALREADY_MARKED',
+            reason: 'ALREADY_RECORDED'
+          });
+        } else {
+          throw insertErr;
+        }
+      }
+    }
+
+    res.json({ results });
+  } catch (err) {
+    console.error('Sync error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+// 4. Teacher live & post-sync attendance roster (protected)
+app.get('/api/session/:sessionId/roster', requireTeacherAuth, async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT roll_no, trust_tier, flag_reason, ble_verified, scan_timestamp_ms
+       FROM attendance_records
+       WHERE session_id = $1
+       ORDER BY id ASC`,
+      [req.params.sessionId]
+    );
+
+    const records = rows.map((r) => ({
+      studentId: r.roll_no,
+      status: r.trust_tier,
+      flags: r.flag_reason ? r.flag_reason.split(', ').filter(Boolean) : [],
+      bleVerified: Boolean(r.ble_verified),
+      scanTimestampMs: Number(r.scan_timestamp_ms)
+    }));
+
+    res.json({ sessionId: req.params.sessionId, count: records.length, records });
+  } catch (err) {
+    console.error('Roster error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+// 5. CSV export for any session (protected)
+app.get('/api/session/:id/csv', requireTeacherAuth, async (req, res) => {
+  try {
+    const sessionId = req.params.id;
+    const { rows } = await db.query(
+      `SELECT roll_no, scan_timestamp_ms, synced_at_ms, trust_tier, ble_verified
+       FROM attendance_records
+       WHERE session_id = $1
+       ORDER BY id ASC`,
+      [sessionId]
+    );
+
+    const lines = ['rollNumber,timestamp,status,bleVerified'];
+    for (const r of rows) {
+      const tsMs = Number(r.scan_timestamp_ms) || Number(r.synced_at_ms);
+      const ts = tsMs ? new Date(tsMs).toISOString() : '';
+      lines.push([
+        csvCell(r.roll_no),
+        csvCell(ts),
+        csvCell(r.trust_tier),
+        csvCell(Boolean(r.ble_verified))
+      ].join(','));
+    }
+
+    const safeFilename = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="attendance_${safeFilename}.csv"`);
+    res.send(lines.join('\n') + '\n');
+  } catch (err) {
+    console.error('CSV export error:', err);
+    res.status(500).send('Failed to export CSV');
+  }
+});
+
+// 6. Live mobile-responsive web dashboard (PIN-gated via teacher_token cookie)
+app.get('/dashboard', async (req, res) => {
+  const cookies = parseCookies(req.headers.cookie);
+  const claims = verifyTeacherToken(cookies.teacher_token);
+
+  if (!claims) {
+    const loginHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="refresh" content="5" />
+  <title>AttendLock Teacher Login</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #F8FAFC; color: #0F172A; }
+    .login-card { width: 100%; max-width: 380px; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(15,23,42,0.08); }
+    h1 { margin: 0 0 6px; font-size: 1.35rem; }
+    p { margin: 0 0 18px; color: #475569; font-size: 0.9rem; }
+    input { width: 100%; padding: 12px 14px; font-size: 1.1rem; letter-spacing: 0.15em; border: 1px solid #CBD5E1; border-radius: 10px; margin-bottom: 12px; }
+    button { width: 100%; padding: 12px; background: #1D4ED8; color: #FFFFFF; border: none; border-radius: 10px; font-size: 1rem; font-weight: 600; cursor: pointer; }
+    button:hover { background: #1E40AF; }
+    .err { color: #DC2626; font-size: 0.88rem; margin-top: 10px; min-height: 20px; }
+  </style>
+</head>
+<body>
+  <form class="login-card" id="loginForm">
+    <h1>Teacher Dashboard</h1>
+    <p>Enter the Teacher PIN to view sessions and manage device codes.</p>
+    <input id="pinInput" type="password" inputmode="numeric" placeholder="Enter PIN" required autofocus />
+    <button type="submit">Unlock Dashboard</button>
+    <div class="err" id="errMsg"></div>
+  </form>
+  <script>
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const pin = document.getElementById('pinInput').value;
+      const errMsg = document.getElementById('errMsg');
+      errMsg.textContent = '';
+      try {
+        const res = await fetch('/api/teacher/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin })
+        });
+        if (res.ok) {
+          window.location.reload();
+        } else {
+          errMsg.textContent = 'Invalid PIN. Please try again.';
+        }
+      } catch {
+        errMsg.textContent = 'Network error. Please try again.';
+      }
+    });
+  </script>
+</body>
+</html>`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(loginHtml);
+  }
+
+  try {
+    const sessionsRes = await db.query(
+      `SELECT session_id, course_code, faculty_id, created_at
+       FROM sessions
+       ORDER BY created_at DESC`
+    );
+    const logsRes = await db.query(
+      `SELECT session_id, roll_no, scan_timestamp_ms, synced_at_ms, trust_tier, flag_reason, ble_verified
+       FROM attendance_records
+       ORDER BY id DESC`
+    );
+    const studentsRes = await db.query(
+      `SELECT roll_no, android_id, status, registered_at
+       FROM students
+       ORDER BY registered_at DESC`
+    );
+    const unusedCodesRes = await db.query(
+      `SELECT code, roll_no, created_at
+       FROM enrollment_codes
+       WHERE used_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 30`
+    );
+
+    const logsBySession = new Map();
+    for (const row of logsRes.rows) {
+      if (!logsBySession.has(row.session_id)) {
+        logsBySession.set(row.session_id, []);
+      }
+      logsBySession.get(row.session_id).push(row);
+    }
+
+    const sessions = sessionsRes.rows;
+    const sessionCards = sessions.map((session) => {
+      const records = logsBySession.get(session.session_id) || [];
+      const bleCount = records.filter((r) => r.ble_verified).length;
+      const csvUrl = `/api/session/${encodeURIComponent(session.session_id)}/csv`;
+
+      const rowsHtml = records.length
+        ? records.map((r) => {
+            const tsMs = Number(r.scan_timestamp_ms) || Number(r.synced_at_ms);
+            const ts = tsMs ? new Date(tsMs).toLocaleString() : '-';
+            const statusClass = r.trust_tier === 'VERIFIED' ? 'badge-green' : 'badge-amber';
+            const bleLabel = r.ble_verified ? 'BLE VERIFIED' : 'QR ONLY';
+            const bleClass = r.ble_verified ? 'badge-blue' : 'badge-slate';
+            const flagsText = r.flag_reason ? ` (${escapeHtml(r.flag_reason)})` : '';
+
+            return `
+              <tr>
+                <td><strong>${escapeHtml(r.roll_no)}</strong></td>
+                <td>${escapeHtml(ts)}</td>
+                <td><span class="badge ${statusClass}">${escapeHtml(r.trust_tier)}</span>${flagsText}</td>
+                <td><span class="badge ${bleClass}">${bleLabel}</span></td>
+              </tr>`;
+          }).join('')
+        : `<tr><td colspan="4" class="empty">No attendance scans yet for this session.</td></tr>`;
+
+      const startedAt = Number(session.created_at) || Date.now();
+      return `
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>${escapeHtml(session.course_code || 'Session')} <span class="muted">(${escapeHtml(session.session_id)})</span></h2>
+              <p class="meta">Faculty: ${escapeHtml(session.faculty_id || 'FAC01')} • Started: ${escapeHtml(new Date(startedAt).toLocaleString())}</p>
+            </div>
+            <a class="btn" href="${csvUrl}">Download CSV</a>
+          </div>
+          <div class="stats">
+            <div class="stat"><span>Present</span><strong>${records.length}</strong></div>
+            <div class="stat"><span>BLE Verified</span><strong>${bleCount}</strong></div>
+            <div class="stat"><span>QR Only</span><strong>${records.length - bleCount}</strong></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Roll Number</th>
+                  <th>Timestamp</th>
+                  <th>Status</th>
+                  <th>BLE</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        </section>`;
+    }).join('');
+
+    const studentRowsHtml = studentsRes.rows.length
+      ? studentsRes.rows.map((s) => {
+          const regAt = Number(s.registered_at) ? new Date(Number(s.registered_at)).toLocaleString() : '-';
+          return `
+            <tr>
+              <td><strong>${escapeHtml(s.roll_no)}</strong></td>
+              <td><code>${escapeHtml(s.android_id || '-')}</code></td>
+              <td>${escapeHtml(regAt)}</td>
+              <td><button class="btn btn-danger btn-sm" onclick="resetDevice('${escapeHtml(s.roll_no)}')">Reset Device</button></td>
+            </tr>`;
+        }).join('')
+      : `<tr><td colspan="4" class="empty">No devices bound yet.</td></tr>`;
+
+    const unusedCodesHtml = unusedCodesRes.rows.length
+      ? unusedCodesRes.rows.map((c) => `<span class="code-pill">${escapeHtml(c.roll_no)}: <strong>${escapeHtml(c.code)}</strong></span>`).join(' ')
+      : '<span class="muted">No unused enrollment codes.</span>';
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AttendLock Live Dashboard</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #F8FAFC; color: #0F172A; }
     .container { max-width: 980px; margin: 0 auto; padding: 20px 16px 40px; }
     header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .header-actions { display: flex; gap: 8px; }
     h1 { margin: 0; font-size: 1.5rem; }
     .subtitle { margin: 4px 0 0; color: #475569; font-size: 0.9rem; }
     .card { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 18px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(15,23,42,0.06); }
@@ -363,8 +769,13 @@ app.get('/dashboard', (req, res) => {
     .card-head h2 { margin: 0; font-size: 1.15rem; }
     .muted { color: #64748B; font-weight: 500; font-size: 0.85rem; }
     .meta { margin: 4px 0 0; color: #64748B; font-size: 0.85rem; }
-    .btn { display: inline-block; background: #1D4ED8; color: #FFFFFF; text-decoration: none; font-weight: 600; font-size: 0.88rem; padding: 10px 16px; border-radius: 10px; }
+    .btn { display: inline-block; background: #1D4ED8; color: #FFFFFF; text-decoration: none; border: none; font-weight: 600; font-size: 0.88rem; padding: 10px 16px; border-radius: 10px; cursor: pointer; }
     .btn:hover { background: #1E40AF; }
+    .btn-slate { background: #334155; }
+    .btn-slate:hover { background: #1E293B; }
+    .btn-danger { background: #DC2626; }
+    .btn-danger:hover { background: #B91C1C; }
+    .btn-sm { padding: 6px 10px; font-size: 0.8rem; }
     .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
     .stat { background: #F1F5F9; border-radius: 12px; padding: 10px 12px; }
     .stat span { display: block; font-size: 0.78rem; color: #475569; }
@@ -379,6 +790,10 @@ app.get('/dashboard', (req, res) => {
     .badge-blue { background: #2563EB; }
     .badge-slate { background: #64748B; }
     .empty { text-align: center; color: #64748B; padding: 16px 8px; }
+    .enroll-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+    textarea { flex: 1 1 260px; min-height: 46px; padding: 10px; border: 1px solid #CBD5E1; border-radius: 10px; font-family: inherit; font-size: 0.9rem; }
+    .code-box { background: #F1F5F9; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; line-height: 1.8; }
+    .code-pill { display: inline-block; background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px; padding: 2px 8px; margin: 2px 4px 2px 0; font-size: 0.85rem; }
   </style>
 </head>
 <body>
@@ -386,19 +801,103 @@ app.get('/dashboard', (req, res) => {
     <header>
       <div>
         <h1>AttendLock Live Attendance</h1>
-        <p class="subtitle">Auto-refreshes every 5s • ${sessions.length} session(s) • ${db.logs.length} total check-in(s)</p>
+        <p class="subtitle">${sessions.length} session(s) • ${logsRes.rows.length} check-in(s) • ${studentsRes.rows.length} bound device(s)</p>
       </div>
-      <a class="btn" href="/dashboard">Refresh Now</a>
+      <div class="header-actions">
+        <a class="btn" href="/dashboard">Refresh</a>
+        <button class="btn btn-slate" onclick="logout()">Logout</button>
+      </div>
     </header>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Enrollment Codes &amp; Bound Devices</h2>
+          <p class="meta">Generate one-time 6-character codes or reset a student's bound phone.</p>
+        </div>
+      </div>
+      <div class="enroll-row">
+        <textarea id="rollNosInput" placeholder="Enter roll numbers (comma or newline separated, e.g. 110123098, 110123099)"></textarea>
+        <button class="btn" onclick="generateCodes()">Generate Codes</button>
+      </div>
+      <div id="generatedCodesBox" class="code-box" style="display:none;"></div>
+      <div class="code-box"><strong>Active Unused Codes:</strong> ${unusedCodesHtml}</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Roll Number</th>
+              <th>Android ID</th>
+              <th>Registered At</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>${studentRowsHtml}</tbody>
+        </table>
+      </div>
+    </section>
+
     ${sessionCards || '<div class="card"><p class="empty">No class sessions started yet.</p></div>'}
   </div>
+  <script>
+    async function logout() {
+      await fetch('/api/teacher/logout', { method: 'POST' });
+      window.location.reload();
+    }
+    async function generateCodes() {
+      const rollNos = document.getElementById('rollNosInput').value;
+      const box = document.getElementById('generatedCodesBox');
+      const res = await fetch('/api/admin/codes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rollNos })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Failed to generate codes');
+        return;
+      }
+      box.style.display = 'block';
+      box.innerHTML = '<strong>Generated Codes:</strong> ' + data.codes
+        .map(c => '<span class="code-pill">' + c.rollNo + ': <strong>' + c.code + '</strong></span>')
+        .join(' ');
+    }
+    async function resetDevice(rollNo) {
+      if (!confirm('Reset bound device for ' + rollNo + ' and issue a new code?')) return;
+      const res = await fetch('/api/admin/rebind/' + encodeURIComponent(rollNo), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Teacher dashboard reset' })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Reset failed');
+        return;
+      }
+      alert('Device reset for ' + data.rollNo + '. New Enrollment Code: ' + data.code);
+      window.location.reload();
+    }
+  </script>
 </body>
 </html>`;
 
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(html);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
+  } catch (err) {
+    console.error('Dashboard error:', err);
+    res.status(500).send('Failed to load dashboard');
+  }
 });
 
-const PORT = process.env.PORT || 3000; app.listen(PORT, '0.0.0.0', () => {
-  console.log('Attendance Prototype Server running at http://0.0.0.0:3000');
-});
+const PORT = process.env.PORT || 3000;
+
+db.initDb()
+  .then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Attendance Prototype Server running at http://0.0.0.0:${PORT} (PostgreSQL ready)`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to initialize PostgreSQL database:', err);
+    process.exit(1);
+  });
