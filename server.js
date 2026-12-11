@@ -364,16 +364,24 @@ app.post('/api/attendance/sync', async (req, res) => {
         timeSlot,
         nonce,
         qrHmac,
+        bleTokenHex,
         bleToken,
         bleRssi,
         scanTimestampMs,
         latitude,
         longitude,
         signatureBase64,
+        isOffline,
         isOfflineSync
       } = scan;
 
       const normalizedStudent = (studentId || '').trim().toUpperCase();
+      const isOfflineBool = Boolean(isOffline ?? isOfflineSync);
+      const normalizedBleHex = String(bleTokenHex ?? bleToken ?? '').trim().toLowerCase();
+      const scanSlot = Number(timeSlot);
+      const scanTs = Number(scanTimestampMs) || Date.now();
+      const syncedAtMs = Date.now();
+      const syncDelayMs = Math.max(0, syncedAtMs - scanTs);
 
       const deviceRes = await db.query(
         'SELECT roll_no, public_key_pem FROM students WHERE roll_no = $1',
@@ -402,24 +410,24 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
 
-      const serverSlot = Math.floor(Date.now() / 10000);
-      const maxDriftSlots = isOfflineSync ? 3 : 1;
-      if (!isOfflineSync && Math.abs(serverSlot - Number(timeSlot)) > maxDriftSlots) {
+      const serverCurrentSlot = Math.floor(Date.now() / 10000);
+      if (!isOfflineBool && (scanSlot < serverCurrentSlot - 1 || scanSlot > serverCurrentSlot)) {
         results.push({ localId, status: 'REJECTED', reason: 'EXPIRED_QR_SCREENSHOT' });
         continue;
       }
 
+      if (isOfflineBool && syncDelayMs > 2 * 60 * 60 * 1000) {
+        results.push({ localId, status: 'REJECTED', reason: 'OFFLINE_DEADLINE_EXCEEDED' });
+        continue;
+      }
+
       const canonical = [
-        normalizedStudent,
         sessionId,
-        timeSlot,
-        nonce,
-        qrHmac,
-        bleToken || 'NONE',
-        bleRssi ?? -999,
+        normalizedStudent,
+        scanSlot,
         scanTimestampMs,
-        latitude,
-        longitude
+        normalizedBleHex,
+        isOfflineBool
       ].join('|');
 
       let isSigValid = false;
@@ -444,37 +452,33 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
 
-      const flags = [];
-      const expectedBleToken = computeHmac(session.secret_hex, `BLE:${sessionId}:${timeSlot}`);
-      const prevBleToken = computeHmac(session.secret_hex, `BLE:${sessionId}:${Number(timeSlot) - 1}`);
+      const secretBuf = Buffer.from(session.secret_hex, 'utf8');
+      const expectedBleHex = crypto
+        .createHmac('sha256', secretBuf)
+        .update(`BLE:${sessionId}:${scanSlot}`)
+        .digest()
+        .subarray(0, 16)
+        .toString('hex');
+
       const bleVerified = Boolean(
-        bleToken && (bleToken === expectedBleToken || bleToken === prevBleToken)
+        normalizedBleHex.length === 32 && normalizedBleHex === expectedBleHex
       );
 
-      if (!bleVerified) {
-        flags.push('NO_BLE_BEACON');
-      }
-
-      const roomLat = Number(session.room_lat) || 0;
-      const roomLng = Number(session.room_lng) || 0;
-      if (roomLat !== 0 && Number(latitude) !== 0) {
-        const dist = haversineMeters(
-          roomLat,
-          roomLng,
-          Number(latitude),
-          Number(longitude)
-        );
-        if (dist > 120) {
-          flags.push(`OUTSIDE_GEOFENCE_${Math.round(dist)}M`);
+      let trustTier;
+      let flagReason;
+      if (!isOfflineBool) {
+        if (bleVerified) {
+          trustTier = 'VERIFIED';
+          flagReason = null;
+        } else {
+          trustTier = 'FLAGGED';
+          flagReason = 'NO_BLE_BEACON';
         }
+      } else {
+        trustTier = 'OFFLINE_FLAGGED';
+        flagReason = bleVerified ? 'OFFLINE_WITH_BLE' : 'OFFLINE_NO_BLE';
       }
 
-      const status = flags.length === 0 ? 'VERIFIED' : 'FLAGGED';
-      const flagReason = flags.length ? flags.join(', ') : null;
-      const scanTs = Number(scanTimestampMs) || Date.now();
-      const syncedAtMs = Date.now();
-      const syncDelayMs = Math.max(0, syncedAtMs - scanTs);
-      const slotUsed = Number(timeSlot) || 0;
       const signatureHex = Buffer.from(signatureBase64 || '', 'base64').toString('hex');
 
       try {
@@ -487,22 +491,22 @@ app.post('/api/attendance/sync', async (req, res) => {
           [
             sessionId,
             normalizedStudent,
-            slotUsed,
+            scanSlot,
             scanTs,
             syncedAtMs,
             syncDelayMs,
             bleVerified,
-            status,
+            trustTier,
             flagReason,
             signatureHex,
             bleRssi ?? null,
-            Boolean(isOfflineSync)
+            isOfflineBool
           ]
         );
 
         results.push({
           localId,
-          status,
+          status: trustTier,
           reason: flagReason || 'ALL_CHECKS_PASSED'
         });
       } catch (insertErr) {
@@ -687,10 +691,14 @@ app.get('/dashboard', async (req, res) => {
         ? records.map((r) => {
             const tsMs = Number(r.scan_timestamp_ms) || Number(r.synced_at_ms);
             const ts = tsMs ? new Date(tsMs).toLocaleString() : '-';
-            const statusClass = r.trust_tier === 'VERIFIED' ? 'badge-green' : 'badge-amber';
+            const statusClass = r.trust_tier === 'VERIFIED'
+              ? 'badge-green'
+              : (r.trust_tier === 'FLAGGED' ? 'badge-red' : 'badge-amber');
             const bleLabel = r.ble_verified ? 'BLE VERIFIED' : 'QR ONLY';
             const bleClass = r.ble_verified ? 'badge-blue' : 'badge-slate';
-            const flagsText = r.flag_reason ? ` (${escapeHtml(r.flag_reason)})` : '';
+            const flagsText = r.flag_reason
+              ? ` <span class="badge badge-slate">${escapeHtml(r.flag_reason)}</span>`
+              : '';
 
             return `
               <tr>
@@ -787,6 +795,7 @@ app.get('/dashboard', async (req, res) => {
     .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; color: #FFFFFF; }
     .badge-green { background: #16A34A; }
     .badge-amber { background: #D97706; }
+    .badge-red { background: #DC2626; }
     .badge-blue { background: #2563EB; }
     .badge-slate { background: #64748B; }
     .empty { text-align: center; color: #64748B; padding: 16px 8px; }
