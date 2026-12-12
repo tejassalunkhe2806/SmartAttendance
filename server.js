@@ -10,7 +10,61 @@ app.use(express.json());
 const TEACHER_PIN = process.env.TEACHER_PIN || '2026';
 const AUTH_SECRET = process.env.AUTH_SECRET || 'attendlock_teacher_secret_2026';
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const CODE_TTL_MS = 15 * 60 * 1000;
+const MAX_CODE_ATTEMPTS = 5;
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 10 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const loginAttempts = new Map();
+
+function signChallengeToken(challengeBase64) {
+  const exp = Date.now() + 5 * 60 * 1000;
+  const payload = Buffer.from(JSON.stringify({ c: challengeBase64, exp }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+function verifyChallengeToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!parsed.exp || Number(parsed.exp) <= Date.now()) return null;
+    return parsed.c || null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyHardwareAttestation(pubKeyBase64, challengeBase64, attestationChain) {
+  if (!Array.isArray(attestationChain) || attestationChain.length === 0) {
+    return { valid: false, hardwareAttested: false, reason: 'ATTESTATION_CHAIN_REQUIRED' };
+  }
+  try {
+    const leafDer = Buffer.from(attestationChain[0], 'base64');
+    const leafCert = new crypto.X509Certificate(leafDer);
+    const leafSpkiBase64 = leafCert.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    if (leafSpkiBase64 !== pubKeyBase64) {
+      return { valid: false, hardwareAttested: false, reason: 'ATTESTATION_PUBKEY_MISMATCH' };
+    }
+    const challengeRaw = Buffer.from(challengeBase64, 'base64');
+    const hasChallenge = leafDer.includes(challengeRaw) || leafDer.includes(Buffer.from(challengeBase64, 'utf8'));
+    const androidAttestOid = Buffer.from('060a2b06010401d679020111', 'hex');
+    const hasAndroidOid = leafDer.includes(androidAttestOid);
+    if (!hasChallenge) {
+      return { valid: false, hardwareAttested: false, reason: 'ATTESTATION_CHALLENGE_MISMATCH' };
+    }
+    return { valid: true, hardwareAttested: hasAndroidOid, reason: null };
+  } catch {
+    return { valid: false, hardwareAttested: false, reason: 'INVALID_ATTESTATION_CERT' };
+  }
+}
 
 function computeHmac(secret, message) {
   return crypto.createHmac('sha256', secret).update(message).digest('hex').slice(0, 16);
@@ -128,10 +182,23 @@ app.get('/health', async (req, res) => {
 
 // Teacher PIN Auth
 app.post('/api/teacher/login', (req, res) => {
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  const entry = loginAttempts.get(clientIp) || { count: 0, lockedUntil: 0 };
+  if (entry.lockedUntil > Date.now()) {
+    const minsLeft = Math.ceil((entry.lockedUntil - Date.now()) / 60000);
+    return res.status(429).json({ error: 'TOO_MANY_ATTEMPTS', message: 'Locked for ' + minsLeft + 'm' });
+  }
   const { pin, facultyId } = req.body || {};
   if (String(pin || '').trim() !== TEACHER_PIN) {
+    entry.count += 1;
+    if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+      entry.lockedUntil = Date.now() + LOGIN_LOCKOUT_MS;
+      entry.count = 0;
+    }
+    loginAttempts.set(clientIp, entry);
     return res.status(401).json({ error: 'INVALID_PIN' });
   }
+  loginAttempts.delete(clientIp);
   const { token, expiresAtMs } = signTeacherToken((facultyId || 'FAC01').trim() || 'FAC01');
   res.setHeader(
     'Set-Cookie',
@@ -169,8 +236,7 @@ app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
       for (let attempt = 0; attempt < 5; attempt++) {
         try {
           await db.query(
-            `INSERT INTO enrollment_codes (code, roll_no, created_at)
-             VALUES ($1, $2, $3)`,
+            'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $3 + ' + CODE_TTL_MS + ', 0)',
             [code, rollNo, now]
           );
           codes.push({ rollNo, code });
@@ -219,8 +285,7 @@ app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         await db.query(
-          `INSERT INTO enrollment_codes (code, roll_no, created_at)
-           VALUES ($1, $2, $3)`,
+          'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $3 + ' + CODE_TTL_MS + ', 0)',
           [code, rollNo, now]
         );
         break;
@@ -240,10 +305,26 @@ app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
   }
 });
 
-// 1. One-time hardware public key binding per student roll number (requires enrollmentCode + androidId)
+// 0. Issue short-lived hardware attestation challenge nonce
+app.get('/api/device/challenge', (req, res) => {
+  const challengeBase64 = crypto.randomBytes(32).toString('base64');
+  const challengeToken = signChallengeToken(challengeBase64);
+  res.json({ challengeBase64, challengeToken, expiresAtMs: Date.now() + 5 * 60 * 1000 });
+});
+
+// 1. One-time hardware public key binding per student roll number (requires enrollmentCode + androidId + attestation)
 app.post('/api/device/register', async (req, res) => {
   try {
-    const { studentId, publicKeyBase64, publicKeyPem, enrollmentCode, androidId, deviceModel } = req.body || {};
+    const {
+      studentId,
+      publicKeyBase64,
+      publicKeyPem,
+      enrollmentCode,
+      androidId,
+      deviceModel,
+      challengeToken,
+      attestationChain
+    } = req.body || {};
     const pubKey = publicKeyBase64 || publicKeyPem;
     const normalizedId = String(studentId || '').trim().toUpperCase();
     const normalizedCode = String(enrollmentCode || '').trim().toUpperCase();
@@ -252,7 +333,23 @@ app.post('/api/device/register', async (req, res) => {
     if (!normalizedId || !pubKey || !normalizedCode || !cleanAndroidId) {
       return res.status(400).json({
         error: 'MISSING_FIELDS',
-        message: 'studentId, publicKeyPem/publicKeyBase64, enrollmentCode, and androidId are required.'
+        message: 'studentId, publicKeyBase64, enrollmentCode, and androidId are required.'
+      });
+    }
+
+    const challengeBase64 = verifyChallengeToken(challengeToken);
+    if (!challengeBase64) {
+      return res.status(400).json({
+        error: 'INVALID_OR_EXPIRED_CHALLENGE',
+        message: 'Registration challenge expired. Please tap Bind again.'
+      });
+    }
+
+    const attest = verifyHardwareAttestation(pubKey, challengeBase64, attestationChain);
+    if (!attest.valid) {
+      return res.status(403).json({
+        error: 'HARDWARE_ATTESTATION_FAILED',
+        message: attest.reason || 'Hardware key attestation check failed.'
       });
     }
 
@@ -278,30 +375,58 @@ app.post('/api/device/register', async (req, res) => {
       });
     }
 
-    const codeRes = await db.query(
-      `SELECT code FROM enrollment_codes
-       WHERE code = $1 AND roll_no = $2 AND used_at IS NULL`,
-      [normalizedCode, normalizedId]
+    const now = Date.now();
+    const rollCodesRes = await db.query(
+      'SELECT code, expires_at, attempts FROM enrollment_codes WHERE roll_no = $1 AND used_at IS NULL ORDER BY created_at DESC LIMIT 1',
+      [normalizedId]
     );
-    if (codeRes.rows.length === 0) {
+    const activeCodeRow = rollCodesRes.rows[0];
+    if (!activeCodeRow) {
       return res.status(403).json({
         error: 'INVALID_OR_USED_CODE',
-        message: 'Invalid or already used enrollment code for this roll number.'
+        message: 'No active enrollment code found for this roll number.'
+      });
+    }
+    if ((activeCodeRow.attempts || 0) >= MAX_CODE_ATTEMPTS) {
+      return res.status(429).json({
+        error: 'CODE_ATTEMPTS_EXCEEDED',
+        message: 'Too many invalid attempts. Ask teacher for a new code.'
+      });
+    }
+    if (activeCodeRow.expires_at && now > Number(activeCodeRow.expires_at)) {
+      return res.status(410).json({
+        error: 'CODE_EXPIRED',
+        message: 'Enrollment code expired (15 min limit). Ask teacher for a fresh code.'
+      });
+    }
+    if (activeCodeRow.code !== normalizedCode) {
+      await db.query(
+        'UPDATE enrollment_codes SET attempts = COALESCE(attempts, 0) + 1 WHERE code = $1',
+        [activeCodeRow.code]
+      );
+      return res.status(403).json({
+        error: 'INVALID_OR_USED_CODE',
+        message: 'Invalid enrollment code for this roll number.'
       });
     }
 
-    const now = Date.now();
     await db.query(
-      `UPDATE enrollment_codes
-       SET used_at = $1, used_by_android_id = $2
-       WHERE code = $3`,
+      'UPDATE enrollment_codes SET used_at = $1, used_by_android_id = $2 WHERE code = $3',
       [now, cleanAndroidId, normalizedCode]
     );
 
     await db.query(
-      `INSERT INTO students (roll_no, public_key_pem, device_model, android_id, status, registered_at)
-       VALUES ($1, $2, $3, $4, 'ACTIVE', $5)`,
-      [normalizedId, pubKey, deviceModel || null, cleanAndroidId, now]
+      'INSERT INTO students (roll_no, public_key_pem, device_model, android_id, status, registered_at, attestation_cert_chain, attestation_verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+      [
+        normalizedId,
+        pubKey,
+        deviceModel || null,
+        cleanAndroidId,
+        'ACTIVE',
+        now,
+        JSON.stringify(attestationChain),
+        attest.hardwareAttested
+      ]
     );
 
     res.json({ status: 'BOUND', studentId: normalizedId });
@@ -338,6 +463,7 @@ app.post('/api/session/start', requireTeacherAuth, async (req, res) => {
       roomLat: cleanLat,
       roomLng: cleanLng,
       startedAtMs: createdAt,
+      serverTimeMs: createdAt,
       active: true
     });
   } catch (err) {
@@ -390,7 +516,7 @@ app.post('/api/attendance/sync', async (req, res) => {
       const device = deviceRes.rows[0];
 
       const sessionRes = await db.query(
-        'SELECT session_id, secret_hex, room_lat, room_lng FROM sessions WHERE session_id = $1',
+        'SELECT session_id, secret_hex, created_at, active, room_lat, room_lng FROM sessions WHERE session_id = $1',
         [sessionId]
       );
       const session = sessionRes.rows[0];
@@ -404,19 +530,25 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
 
-      const expectedQrHmac = computeHmac(session.secret_hex, `QR:${sessionId}:${timeSlot}:${nonce}`);
+      const expectedQrHmac = computeHmac(session.secret_hex, 'QR:' + sessionId + ':' + timeSlot + ':' + nonce);
       if (qrHmac !== expectedQrHmac) {
         results.push({ localId, status: 'REJECTED', reason: 'FORGED_QR_TOKEN' });
         continue;
       }
 
-      const serverCurrentSlot = Math.floor(Date.now() / 10000);
-      if (!isOfflineBool && (scanSlot < serverCurrentSlot - 1 || scanSlot > serverCurrentSlot)) {
-        results.push({ localId, status: 'REJECTED', reason: 'EXPIRED_QR_SCREENSHOT' });
+      const serverCurrentSlot = Math.floor(syncedAtMs / 10000);
+      const sessionStartSlot = Math.floor(Number(session.created_at) / 10000);
+      if (scanSlot > serverCurrentSlot + 1) {
+        results.push({ localId, status: 'REJECTED', reason: 'FUTURE_SLOT_INVALID' });
+        continue;
+      }
+      if (scanSlot < sessionStartSlot - 1) {
+        results.push({ localId, status: 'REJECTED', reason: 'PRE_SESSION_SLOT_INVALID' });
         continue;
       }
 
-      if (isOfflineBool && syncDelayMs > 2 * 60 * 60 * 1000) {
+      const isLiveArrival = scanSlot >= serverCurrentSlot - 1 && scanSlot <= serverCurrentSlot;
+      if (!isLiveArrival && syncDelayMs > 2 * 60 * 60 * 1000) {
         results.push({ localId, status: 'REJECTED', reason: 'OFFLINE_DEADLINE_EXCEEDED' });
         continue;
       }
@@ -466,7 +598,7 @@ app.post('/api/attendance/sync', async (req, res) => {
 
       let trustTier;
       let flagReason;
-      if (!isOfflineBool) {
+      if (isLiveArrival) {
         if (bleVerified) {
           trustTier = 'VERIFIED';
           flagReason = null;
@@ -476,7 +608,7 @@ app.post('/api/attendance/sync', async (req, res) => {
         }
       } else {
         trustTier = 'OFFLINE_FLAGGED';
-        flagReason = bleVerified ? 'OFFLINE_WITH_BLE' : 'OFFLINE_NO_BLE';
+        flagReason = bleVerified ? 'DELAYED_WITH_BLE' : 'DELAYED_NO_BLE';
       }
 
       const signatureHex = Buffer.from(signatureBase64 || '', 'base64').toString('hex');
@@ -750,7 +882,7 @@ app.post('/api/schedule/:scheduleId/start', requireTeacherAuth, async (req, res)
       [sessionId, scheduleId]
     );
 
-    res.json({ sessionId, courseCode, sessionSecret, startedAtMs });
+    res.json({ sessionId, courseCode, sessionSecret, startedAtMs, serverTimeMs: startedAtMs });
   } catch (err) {
     console.error('Start scheduled class error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
@@ -775,7 +907,8 @@ app.get('/api/sessions/active', requireTeacherAuth, async (req, res) => {
         sessionId: r.session_id,
         courseCode: r.course_code,
         sessionSecret: r.secret_hex,
-        startedAtMs: Number(r.created_at)
+        startedAtMs: Number(r.created_at),
+        serverTimeMs: Date.now()
       }
     });
   } catch (err) {
@@ -822,9 +955,42 @@ app.post('/api/admin/manual-mark', requireTeacherAuth, async (req, res) => {
       [cleanSession, cleanRoll, now, flagReason]
     );
 
+    await db.query(
+      'INSERT INTO rebind_audit_log (roll_no, action, old_android_id, reason, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [cleanRoll, 'MANUAL_MARK', cleanSession, flagReason, now]
+    );
+
     res.json({ ok: true, sessionId: cleanSession, rollNo: cleanRoll, trustTier: 'MANUAL_OVERRIDE' });
   } catch (err) {
     console.error('Manual mark error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.post('/api/admin/approve-scan', requireTeacherAuth, async (req, res) => {
+  try {
+    const { sessionId, rollNo, reason } = req.body || {};
+    const cleanSession = String(sessionId || '').trim();
+    const cleanRoll = String(rollNo || '').trim().toUpperCase();
+    const approveReason = String(reason || 'TEACHER_APPROVED_FLAG').trim() || 'TEACHER_APPROVED_FLAG';
+    if (!cleanSession || !cleanRoll) {
+      return res.status(400).json({ error: 'SESSION_AND_ROLL_REQUIRED' });
+    }
+
+    const now = Date.now();
+    await db.query(
+      'UPDATE attendance_records SET trust_tier = $3, flag_reason = $4, synced_at_ms = $5 WHERE session_id = $1 AND roll_no = $2',
+      [cleanSession, cleanRoll, 'APPROVED_OVERRIDE', approveReason, now]
+    );
+
+    await db.query(
+      'INSERT INTO rebind_audit_log (roll_no, action, old_android_id, reason, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [cleanRoll, 'APPROVE_SCAN', cleanSession, approveReason, now]
+    );
+
+    res.json({ ok: true, sessionId: cleanSession, rollNo: cleanRoll, trustTier: 'APPROVED_OVERRIDE' });
+  } catch (err) {
+    console.error('Approve scan error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
   }
 });
@@ -1228,7 +1394,19 @@ app.get('/dashboard', async (req, res) => {
   <script>
     document.getElementById('schDate').value = new Date().toISOString().slice(0, 10);
     let activeSession = null;
+    let clockOffsetMs = 0;
     let qrTimer = null;
+
+    async function syncServerClock() {
+      try {
+        const res = await fetch('/health');
+        if (res.ok) {
+          const h = await res.json();
+          if (h.serverTimeMs) clockOffsetMs = h.serverTimeMs - Date.now();
+        }
+      } catch {}
+    }
+    syncServerClock();
     let rosterTimer = null;
     let lastSlot = -1;
 
@@ -1326,8 +1504,9 @@ app.get('/dashboard', async (req, res) => {
 
       const tickQr = async () => {
         if (!activeSession) return;
-        const slot = Math.floor(Date.now() / 10000);
-        const secsLeft = 10 - (Math.floor(Date.now() / 1000) % 10);
+        const syncedNow = Date.now() + clockOffsetMs;
+        const slot = Math.floor(syncedNow / 10000);
+        const secsLeft = 10 - (Math.floor(syncedNow / 1000) % 10);
         document.getElementById('qrTimerText').textContent = 'Slot ' + slot + ' • Rotates in ' + secsLeft + 's';
         if (slot !== lastSlot) {
           lastSlot = slot;
@@ -1348,12 +1527,22 @@ app.get('/dashboard', async (req, res) => {
         const data = await res.json();
         document.getElementById('liveRosterWrap').innerHTML = data.records.length
           ? '<table><thead><tr><th>Roll No</th><th>Status</th><th>BLE</th></tr></thead><tbody>' +
-            data.records.slice().reverse().map(r => '<tr><td><strong>' + r.studentId + '</strong></td><td>' + r.status + '</td><td>' + (r.bleVerified ? 'BLE VERIFIED' : 'QR / MANUAL') + '</td></tr>').join('') +
+            data.records.slice().reverse().map(r => { const isFlagged = r.status === 'FLAGGED' || r.status === 'OFFLINE_FLAGGED'; const act = isFlagged ? ' <button class="btn btn-sm btn-green" onclick="approveScan(\'' + r.studentId + '\')">Approve</button>' : ''; return '<tr><td><strong>' + r.studentId + '</strong></td><td>' + r.status + act + '</td><td>' + (r.bleVerified ? 'BLE VERIFIED' : 'QR / MANUAL') + '</td></tr>'; }).join('') +
             '</tbody></table>'
           : '<p class="empty">Waiting for student scans...</p>';
       };
       refreshLiveRoster();
       rosterTimer = setInterval(refreshLiveRoster, 3000);
+    }
+
+    async function approveScan(rollNo) {
+      if (!activeSession) return;
+      const res = await fetch('/api/admin/approve-scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: activeSession.sessionId, rollNo, reason: 'Teacher dashboard approved' })
+      });
+      if (!res.ok) alert('Approve failed');
     }
 
     async function manualMark() {

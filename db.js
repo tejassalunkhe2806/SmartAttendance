@@ -84,6 +84,14 @@ async function initDb() {
     )
   `);
 
+  await pool.query(
+    'ALTER TABLE enrollment_codes ADD COLUMN IF NOT EXISTS expires_at BIGINT, ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0'
+  );
+
+  await pool.query(
+    'ALTER TABLE students ADD COLUMN IF NOT EXISTS attestation_cert_chain TEXT, ADD COLUMN IF NOT EXISTS attestation_verified BOOLEAN DEFAULT FALSE'
+  );
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS rebind_audit_log (
       id SERIAL PRIMARY KEY,
