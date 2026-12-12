@@ -94,6 +94,35 @@ async function initDb() {
       created_at BIGINT NOT NULL
     )
   `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS courses (
+      course_code TEXT PRIMARY KEY,
+      course_name TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS course_enrollments (
+      course_code TEXT NOT NULL,
+      roll_no TEXT NOT NULL,
+      PRIMARY KEY (course_code, roll_no)
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS scheduled_classes (
+      schedule_id TEXT PRIMARY KEY,
+      course_code TEXT NOT NULL,
+      topic TEXT,
+      class_date TEXT NOT NULL,
+      start_time TEXT NOT NULL,
+      status TEXT DEFAULT 'UPCOMING',
+      session_id TEXT,
+      created_at BIGINT NOT NULL
+    )
+  `);
 }
 
 module.exports = {

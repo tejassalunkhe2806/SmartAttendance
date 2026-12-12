@@ -589,6 +589,298 @@ app.get('/api/session/:id/csv', requireTeacherAuth, async (req, res) => {
   }
 });
 
+// Stage 5: Courses, Schedule, Laptop-Mobile Sync, Manual Override & Percentage Analytics
+app.post('/api/courses', requireTeacherAuth, async (req, res) => {
+  try {
+    const { courseCode, courseName, rollNos } = req.body || {};
+    const code = String(courseCode || '').trim().toUpperCase();
+    const name = String(courseName || code).trim();
+    if (!code) {
+      return res.status(400).json({ error: 'COURSE_CODE_REQUIRED' });
+    }
+
+    await db.query(
+      `INSERT INTO courses (course_code, course_name, created_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (course_code) DO UPDATE SET course_name = EXCLUDED.course_name`,
+      [code, name, Date.now()]
+    );
+
+    const list = Array.isArray(rollNos) ? rollNos : String(rollNos || '').split(/[\s,;]+/);
+    const cleanRolls = [...new Set(list.map((r) => String(r || '').trim().toUpperCase()).filter(Boolean))];
+    for (const roll of cleanRolls) {
+      await db.query(
+        `INSERT INTO course_enrollments (course_code, roll_no)
+         VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [code, roll]
+      );
+    }
+
+    res.json({ courseCode: code, courseName: name, enrolledAdded: cleanRolls.length });
+  } catch (err) {
+    console.error('Create course error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.get('/api/courses', requireTeacherAuth, async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT c.course_code, c.course_name, c.created_at,
+              COUNT(e.roll_no)::INT AS enrolled_count
+       FROM courses c
+       LEFT JOIN course_enrollments e ON c.course_code = e.course_code
+       GROUP BY c.course_code
+       ORDER BY c.course_code ASC`
+    );
+    res.json({
+      courses: rows.map((r) => ({
+        courseCode: r.course_code,
+        courseName: r.course_name,
+        enrolledCount: r.enrolled_count,
+        createdAt: Number(r.created_at)
+      }))
+    });
+  } catch (err) {
+    console.error('List courses error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.post('/api/schedule', requireTeacherAuth, async (req, res) => {
+  try {
+    const { courseCode, topic, classDate, startTime } = req.body || {};
+    const code = String(courseCode || '').trim().toUpperCase();
+    const date = String(classDate || '').trim();
+    const time = String(startTime || '').trim();
+    if (!code || !date || !time) {
+      return res.status(400).json({ error: 'COURSE_DATE_TIME_REQUIRED' });
+    }
+    const scheduleId = `SCH_${Date.now()}`;
+    const now = Date.now();
+
+    await db.query(
+      `INSERT INTO courses (course_code, course_name, created_at)
+       VALUES ($1, $1, $2) ON CONFLICT (course_code) DO NOTHING`,
+      [code, now]
+    );
+
+    await db.query(
+      `INSERT INTO scheduled_classes (schedule_id, course_code, topic, class_date, start_time, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'UPCOMING', $6)`,
+      [scheduleId, code, topic || '', date, time, now]
+    );
+
+    res.json({ scheduleId, courseCode: code, topic: topic || '', classDate: date, startTime: time, status: 'UPCOMING' });
+  } catch (err) {
+    console.error('Create schedule error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.get('/api/schedule', requireTeacherAuth, async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT s.schedule_id, s.course_code, s.topic, s.class_date, s.start_time,
+              s.status, s.session_id, s.created_at,
+              COUNT(a.id)::INT AS attendance_count
+       FROM scheduled_classes s
+       LEFT JOIN attendance_records a ON s.session_id = a.session_id
+       GROUP BY s.schedule_id
+       ORDER BY s.class_date ASC, s.start_time ASC`
+    );
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const upcoming = [];
+    const today = [];
+    const completed = [];
+
+    for (const r of rows) {
+      const item = {
+        scheduleId: r.schedule_id,
+        courseCode: r.course_code,
+        topic: r.topic || '',
+        classDate: r.class_date,
+        startTime: r.start_time,
+        status: r.status,
+        sessionId: r.session_id || null,
+        attendanceCount: r.attendance_count
+      };
+      if (r.status === 'COMPLETED') {
+        completed.push(item);
+      } else if (r.class_date === todayStr) {
+        today.push(item);
+      } else {
+        upcoming.push(item);
+      }
+    }
+
+    res.json({ today, upcoming, completed });
+  } catch (err) {
+    console.error('Get schedule error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.post('/api/schedule/:scheduleId/start', requireTeacherAuth, async (req, res) => {
+  try {
+    const { scheduleId } = req.params;
+    const schedRes = await db.query(
+      'SELECT schedule_id, course_code FROM scheduled_classes WHERE schedule_id = $1',
+      [scheduleId]
+    );
+    if (schedRes.rows.length === 0) {
+      return res.status(404).json({ error: 'SCHEDULE_NOT_FOUND' });
+    }
+
+    const courseCode = schedRes.rows[0].course_code;
+    const startedAtMs = Date.now();
+    const sessionId = `${courseCode}_${startedAtMs}`;
+    const sessionSecret = crypto.randomBytes(24).toString('hex');
+    const facultyId = req.teacher?.facultyId || 'FAC01';
+
+    await db.query(
+      `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng)
+       VALUES ($1, $2, $3, 'projector', $4, TRUE, $5, 0, 0)`,
+      [sessionId, courseCode, sessionSecret, startedAtMs, facultyId]
+    );
+
+    await db.query(
+      `UPDATE scheduled_classes SET status = 'LIVE', session_id = $1 WHERE schedule_id = $2`,
+      [sessionId, scheduleId]
+    );
+
+    res.json({ sessionId, courseCode, sessionSecret, startedAtMs });
+  } catch (err) {
+    console.error('Start scheduled class error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.get('/api/sessions/active', requireTeacherAuth, async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT session_id, course_code, secret_hex, created_at
+       FROM sessions
+       WHERE active = TRUE
+       ORDER BY created_at DESC
+       LIMIT 1`
+    );
+    if (rows.length === 0) {
+      return res.json({ activeSession: null });
+    }
+    const r = rows[0];
+    res.json({
+      activeSession: {
+        sessionId: r.session_id,
+        courseCode: r.course_code,
+        sessionSecret: r.secret_hex,
+        startedAtMs: Number(r.created_at)
+      }
+    });
+  } catch (err) {
+    console.error('Active session error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.post('/api/session/:sessionId/end', requireTeacherAuth, async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    await db.query('UPDATE sessions SET active = FALSE WHERE session_id = $1', [sessionId]);
+    await db.query(
+      `UPDATE scheduled_classes SET status = 'COMPLETED' WHERE session_id = $1`,
+      [sessionId]
+    );
+    res.json({ ok: true, sessionId, status: 'COMPLETED' });
+  } catch (err) {
+    console.error('End session error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.post('/api/admin/manual-mark', requireTeacherAuth, async (req, res) => {
+  try {
+    const { sessionId, rollNo, reason } = req.body || {};
+    const cleanSession = String(sessionId || '').trim();
+    const cleanRoll = String(rollNo || '').trim().toUpperCase();
+    const flagReason = String(reason || 'TEACHER_OVERRIDE').trim() || 'TEACHER_OVERRIDE';
+    if (!cleanSession || !cleanRoll) {
+      return res.status(400).json({ error: 'SESSION_AND_ROLL_REQUIRED' });
+    }
+
+    const now = Date.now();
+    await db.query(
+      `INSERT INTO attendance_records (
+         session_id, roll_no, slot_used, scan_timestamp_ms, synced_at_ms,
+         sync_delay_ms, ble_verified, trust_tier, flag_reason, signature_hex
+       ) VALUES ($1, $2, 0, $3, $3, 0, FALSE, 'MANUAL_OVERRIDE', $4, 'MANUAL')
+       ON CONFLICT (session_id, roll_no) DO UPDATE
+       SET trust_tier = 'MANUAL_OVERRIDE',
+           flag_reason = EXCLUDED.flag_reason,
+           synced_at_ms = EXCLUDED.synced_at_ms`,
+      [cleanSession, cleanRoll, now, flagReason]
+    );
+
+    res.json({ ok: true, sessionId: cleanSession, rollNo: cleanRoll, trustTier: 'MANUAL_OVERRIDE' });
+  } catch (err) {
+    console.error('Manual mark error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.get('/api/analytics/course/:courseCode', requireTeacherAuth, async (req, res) => {
+  try {
+    const courseCode = String(req.params.courseCode || '').trim().toUpperCase();
+    const sessRes = await db.query(
+      `SELECT session_id FROM sessions WHERE course_code = $1`,
+      [courseCode]
+    );
+    const totalClasses = sessRes.rows.length;
+
+    const enrolledRes = await db.query(
+      `SELECT roll_no FROM course_enrollments WHERE course_code = $1 ORDER BY roll_no ASC`,
+      [courseCode]
+    );
+
+    const attRes = await db.query(
+      `SELECT a.roll_no, COUNT(DISTINCT a.session_id)::INT AS attended
+       FROM attendance_records a
+       INNER JOIN sessions s ON a.session_id = s.session_id
+       WHERE s.course_code = $1
+       GROUP BY a.roll_no`,
+      [courseCode]
+    );
+
+    const attendedMap = new Map(attRes.rows.map((r) => [r.roll_no, r.attended]));
+    const allRolls = new Set([
+      ...enrolledRes.rows.map((r) => r.roll_no),
+      ...attRes.rows.map((r) => r.roll_no)
+    ]);
+
+    const students = [...allRolls].sort().map((rollNo) => {
+      const attended = attendedMap.get(rollNo) || 0;
+      const percentage = totalClasses > 0 ? Math.round((attended / totalClasses) * 100) : 0;
+      return {
+        rollNo,
+        attended,
+        total: totalClasses,
+        percentage,
+        shortage: percentage < 75
+      };
+    });
+
+    const classAverage = students.length > 0
+      ? Math.round(students.reduce((sum, s) => sum + s.percentage, 0) / students.length)
+      : 0;
+
+    res.json({ courseCode, totalClasses, classAverage, students });
+  } catch (err) {
+    console.error('Analytics error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
 // 6. Live mobile-responsive web dashboard (PIN-gated via teacher_token cookie)
 app.get('/dashboard', async (req, res) => {
   const cookies = parseCookies(req.headers.cookie);
@@ -763,15 +1055,21 @@ app.get('/dashboard', async (req, res) => {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AttendLock Live Dashboard</title>
+  <title>AttendLock Teacher Portal</title>
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #F8FAFC; color: #0F172A; }
-    .container { max-width: 980px; margin: 0 auto; padding: 20px 16px 40px; }
-    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .container { max-width: 1040px; margin: 0 auto; padding: 20px 16px 48px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
     .header-actions { display: flex; gap: 8px; }
     h1 { margin: 0; font-size: 1.5rem; }
     .subtitle { margin: 4px 0 0; color: #475569; font-size: 0.9rem; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .tab-btn { padding: 10px 16px; border: 1px solid #CBD5E1; background: #FFFFFF; color: #334155; border-radius: 10px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
+    .tab-btn.active { background: #1D4ED8; color: #FFFFFF; border-color: #1D4ED8; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
     .card { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 18px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(15,23,42,0.06); }
     .card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
     .card-head h2 { margin: 0; font-size: 1.15rem; }
@@ -779,11 +1077,12 @@ app.get('/dashboard', async (req, res) => {
     .meta { margin: 4px 0 0; color: #64748B; font-size: 0.85rem; }
     .btn { display: inline-block; background: #1D4ED8; color: #FFFFFF; text-decoration: none; border: none; font-weight: 600; font-size: 0.88rem; padding: 10px 16px; border-radius: 10px; cursor: pointer; }
     .btn:hover { background: #1E40AF; }
+    .btn-green { background: #16A34A; }
     .btn-slate { background: #334155; }
-    .btn-slate:hover { background: #1E293B; }
     .btn-danger { background: #DC2626; }
-    .btn-danger:hover { background: #B91C1C; }
     .btn-sm { padding: 6px 10px; font-size: 0.8rem; }
+    .grid-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    input, select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #CBD5E1; border-radius: 10px; font-family: inherit; font-size: 0.9rem; }
     .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
     .stat { background: #F1F5F9; border-radius: 12px; padding: 10px 12px; }
     .stat span { display: block; font-size: 0.78rem; color: #475569; }
@@ -800,16 +1099,17 @@ app.get('/dashboard', async (req, res) => {
     .badge-slate { background: #64748B; }
     .empty { text-align: center; color: #64748B; padding: 16px 8px; }
     .enroll-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
-    textarea { flex: 1 1 260px; min-height: 46px; padding: 10px; border: 1px solid #CBD5E1; border-radius: 10px; font-family: inherit; font-size: 0.9rem; }
     .code-box { background: #F1F5F9; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; line-height: 1.8; }
     .code-pill { display: inline-block; background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px; padding: 2px 8px; margin: 2px 4px 2px 0; font-size: 0.85rem; }
+    .projector-box { display: flex; flex-direction: column; align-items: center; padding: 20px; background: #FFFFFF; border-radius: 16px; border: 2px solid #E2E8F0; margin-bottom: 16px; }
+    #qrContainer { padding: 12px; background: #FFFFFF; }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <div>
-        <h1>AttendLock Live Attendance</h1>
+        <h1>AttendLock Teacher Portal</h1>
         <p class="subtitle">${sessions.length} session(s) • ${logsRes.rows.length} check-in(s) • ${studentsRes.rows.length} bound device(s)</p>
       </div>
       <div class="header-actions">
@@ -818,41 +1118,289 @@ app.get('/dashboard', async (req, res) => {
       </div>
     </header>
 
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2>Enrollment Codes &amp; Bound Devices</h2>
-          <p class="meta">Generate one-time 6-character codes or reset a student's bound phone.</p>
-        </div>
-      </div>
-      <div class="enroll-row">
-        <textarea id="rollNosInput" placeholder="Enter roll numbers (comma or newline separated, e.g. 110123098, 110123099)"></textarea>
-        <button class="btn" onclick="generateCodes()">Generate Codes</button>
-      </div>
-      <div id="generatedCodesBox" class="code-box" style="display:none;"></div>
-      <div class="code-box"><strong>Active Unused Codes:</strong> ${unusedCodesHtml}</div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Roll Number</th>
-              <th>Android ID</th>
-              <th>Registered At</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>${studentRowsHtml}</tbody>
-        </table>
-      </div>
-    </section>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('schedule', this)">Schedule &amp; Projector</button>
+      <button class="tab-btn" onclick="switchTab('live', this)">Live Session</button>
+      <button class="tab-btn" onclick="switchTab('reports', this)">Course % Reports</button>
+      <button class="tab-btn" onclick="switchTab('codes', this)">Codes &amp; Devices</button>
+    </div>
 
-    ${sessionCards || '<div class="card"><p class="empty">No class sessions started yet.</p></div>'}
+    <div id="tab-schedule" class="tab-panel active">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Schedule New Class</h2>
+            <p class="meta">Add an upcoming class and launch Projector QR mode directly.</p>
+          </div>
+        </div>
+        <div class="grid-form">
+          <input id="schCourse" placeholder="Course Code (e.g. IC401)" value="IC401" />
+          <input id="schTopic" placeholder="Topic (e.g. Lecture 5)" />
+          <input id="schDate" type="date" />
+          <input id="schTime" type="time" value="10:00" />
+        </div>
+        <button class="btn" onclick="addSchedule()">+ Add Class</button>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Scheduled Classes</h2></div>
+        <div id="scheduleList" class="table-wrap"><p class="empty">Loading schedule...</p></div>
+      </section>
+    </div>
+
+    <div id="tab-live" class="tab-panel">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 id="liveTitle">No Active Session</h2>
+            <p class="meta" id="liveMeta">Start a class from Schedule or sync with a mobile session.</p>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <a id="liveCsvBtn" class="btn btn-slate" style="display:none;" href="#">Download CSV</a>
+            <button id="endClassBtn" class="btn btn-danger" style="display:none;" onclick="endActiveClass()">End Class</button>
+          </div>
+        </div>
+
+        <div id="projectorWrap" class="projector-box" style="display:none;">
+          <div id="qrContainer"></div>
+          <p id="qrTimerText" style="font-weight:700;margin:10px 0 0;color:#1D4ED8;">Rotating every 10s</p>
+        </div>
+
+        <div id="manualOverrideRow" class="enroll-row" style="display:none;">
+          <input id="overrideRoll" style="max-width:200px;" placeholder="Roll No (e.g. 110123098)" />
+          <input id="overrideReason" style="max-width:240px;" placeholder="Reason (optional)" />
+          <button class="btn btn-green" onclick="manualMark()">Mark Present</button>
+        </div>
+
+        <div id="liveRosterWrap" class="table-wrap"></div>
+      </section>
+
+      ${sessionCards || '<div class="card"><p class="empty">No past sessions yet.</p></div>'}
+    </div>
+
+    <div id="tab-reports" class="tab-panel">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Course Attendance % Reports</h2>
+            <p class="meta">Students below 75% are highlighted with a shortage alert.</p>
+          </div>
+        </div>
+        <div class="enroll-row">
+          <input id="reportCourseCode" style="max-width:200px;" placeholder="Course Code (e.g. IC401)" value="IC401" />
+          <button class="btn" onclick="loadReport()">Load Report</button>
+        </div>
+        <div id="reportSummary" class="stats" style="display:none;"></div>
+        <div id="reportTableWrap" class="table-wrap"></div>
+      </section>
+    </div>
+
+    <div id="tab-codes" class="tab-panel">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Enrollment Codes &amp; Bound Devices</h2>
+            <p class="meta">Generate one-time 6-character codes or reset a student's bound phone.</p>
+          </div>
+        </div>
+        <div class="enroll-row">
+          <textarea id="rollNosInput" placeholder="Enter roll numbers (comma or newline separated, e.g. 110123098, 110123099)"></textarea>
+          <button class="btn" onclick="generateCodes()">Generate Codes</button>
+        </div>
+        <div id="generatedCodesBox" class="code-box" style="display:none;"></div>
+        <div class="code-box"><strong>Active Unused Codes:</strong> ${unusedCodesHtml}</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Roll Number</th>
+                <th>Android ID</th>
+                <th>Registered At</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>${studentRowsHtml}</tbody>
+          </table>
+        </div>
+      </section>
+    </div>
   </div>
   <script>
+    document.getElementById('schDate').value = new Date().toISOString().slice(0, 10);
+    let activeSession = null;
+    let qrTimer = null;
+    let rosterTimer = null;
+    let lastSlot = -1;
+
+    function switchTab(name, btn) {
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-' + name).classList.add('active');
+      if (btn) btn.classList.add('active');
+      if (name === 'schedule') loadSchedule();
+      if (name === 'live') checkActiveSession();
+    }
+
     async function logout() {
       await fetch('/api/teacher/logout', { method: 'POST' });
       window.location.reload();
     }
+
+    async function loadSchedule() {
+      const res = await fetch('/api/schedule');
+      if (!res.ok) return;
+      const data = await res.json();
+      const all = [...data.today, ...data.upcoming, ...data.completed];
+      const el = document.getElementById('scheduleList');
+      if (!all.length) {
+        el.innerHTML = '<p class="empty">No scheduled classes yet.</p>';
+        return;
+      }
+      el.innerHTML = '<table><thead><tr><th>Date</th><th>Time</th><th>Course</th><th>Topic</th><th>Status</th><th>Action</th></tr></thead><tbody>' +
+        all.map(s => {
+          const btn = s.status === 'COMPLETED'
+            ? '<span class="muted">Done (' + s.attendanceCount + ')</span>'
+            : '<button class="btn btn-sm btn-green" onclick="startAndProject(\\'' + s.scheduleId + '\\')">Start &amp; Project QR</button>';
+          return '<tr><td>' + s.classDate + '</td><td>' + s.startTime + '</td><td><strong>' + s.courseCode + '</strong></td><td>' + (s.topic || '-') + '</td><td><span class="badge badge-blue">' + s.status + '</span></td><td>' + btn + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    }
+
+    async function addSchedule() {
+      const courseCode = document.getElementById('schCourse').value;
+      const topic = document.getElementById('schTopic').value;
+      const classDate = document.getElementById('schDate').value;
+      const startTime = document.getElementById('schTime').value;
+      const res = await fetch('/api/schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ courseCode, topic, classDate, startTime })
+      });
+      if (res.ok) {
+        document.getElementById('schTopic').value = '';
+        loadSchedule();
+      } else {
+        alert('Failed to schedule class');
+      }
+    }
+
+    async function startAndProject(scheduleId) {
+      const res = await fetch('/api/schedule/' + encodeURIComponent(scheduleId) + '/start', { method: 'POST' });
+      if (!res.ok) { alert('Failed to start class'); return; }
+      const data = await res.json();
+      activeSession = data;
+      switchTab('live', document.querySelectorAll('.tab-btn')[1]);
+      startProjectorLoops();
+    }
+
+    async function checkActiveSession() {
+      const res = await fetch('/api/sessions/active');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.activeSession) {
+        activeSession = data.activeSession;
+        startProjectorLoops();
+      }
+    }
+
+    async function hmacHex16(secret, msg) {
+      const enc = new TextEncoder();
+      const key = await window.crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const sig = await window.crypto.subtle.sign('HMAC', key, enc.encode(msg));
+      return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+    }
+
+    function startProjectorLoops() {
+      if (!activeSession) return;
+      document.getElementById('liveTitle').textContent = activeSession.courseCode + ' (' + activeSession.sessionId + ')';
+      document.getElementById('liveMeta').textContent = 'Projecting rotating QR • Teacher phone can sync BLE in Live tab';
+      document.getElementById('projectorWrap').style.display = 'flex';
+      document.getElementById('manualOverrideRow').style.display = 'flex';
+      document.getElementById('endClassBtn').style.display = 'inline-block';
+      const csvBtn = document.getElementById('liveCsvBtn');
+      csvBtn.style.display = 'inline-block';
+      csvBtn.href = '/api/session/' + encodeURIComponent(activeSession.sessionId) + '/csv';
+
+      if (qrTimer) clearInterval(qrTimer);
+      if (rosterTimer) clearInterval(rosterTimer);
+      lastSlot = -1;
+
+      const tickQr = async () => {
+        if (!activeSession) return;
+        const slot = Math.floor(Date.now() / 10000);
+        const secsLeft = 10 - (Math.floor(Date.now() / 1000) % 10);
+        document.getElementById('qrTimerText').textContent = 'Slot ' + slot + ' • Rotates in ' + secsLeft + 's';
+        if (slot !== lastSlot) {
+          lastSlot = slot;
+          const nonce = Math.random().toString(36).slice(2, 8);
+          const qrHmac = await hmacHex16(activeSession.sessionSecret, 'QR:' + activeSession.sessionId + ':' + slot + ':' + nonce);
+          const container = document.getElementById('qrContainer');
+          container.innerHTML = '';
+          new QRCode(container, { text: activeSession.sessionId + '|' + slot + '|' + nonce + '|' + qrHmac, width: 280, height: 280 });
+        }
+      };
+      tickQr();
+      qrTimer = setInterval(tickQr, 500);
+
+      const refreshLiveRoster = async () => {
+        if (!activeSession) return;
+        const res = await fetch('/api/session/' + encodeURIComponent(activeSession.sessionId) + '/roster');
+        if (!res.ok) return;
+        const data = await res.json();
+        document.getElementById('liveRosterWrap').innerHTML = data.records.length
+          ? '<table><thead><tr><th>Roll No</th><th>Status</th><th>BLE</th></tr></thead><tbody>' +
+            data.records.slice().reverse().map(r => '<tr><td><strong>' + r.studentId + '</strong></td><td>' + r.status + '</td><td>' + (r.bleVerified ? 'BLE VERIFIED' : 'QR / MANUAL') + '</td></tr>').join('') +
+            '</tbody></table>'
+          : '<p class="empty">Waiting for student scans...</p>';
+      };
+      refreshLiveRoster();
+      rosterTimer = setInterval(refreshLiveRoster, 3000);
+    }
+
+    async function manualMark() {
+      if (!activeSession) return;
+      const rollNo = document.getElementById('overrideRoll').value;
+      const reason = document.getElementById('overrideReason').value;
+      const res = await fetch('/api/admin/manual-mark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: activeSession.sessionId, rollNo, reason })
+      });
+      if (res.ok) {
+        document.getElementById('overrideRoll').value = '';
+      } else {
+        alert('Manual mark failed');
+      }
+    }
+
+    async function endActiveClass() {
+      if (!activeSession) return;
+      await fetch('/api/session/' + encodeURIComponent(activeSession.sessionId) + '/end', { method: 'POST' });
+      if (qrTimer) clearInterval(qrTimer);
+      if (rosterTimer) clearInterval(rosterTimer);
+      activeSession = null;
+      window.location.reload();
+    }
+
+    async function loadReport() {
+      const code = document.getElementById('reportCourseCode').value.trim();
+      if (!code) return;
+      const res = await fetch('/api/analytics/course/' + encodeURIComponent(code));
+      if (!res.ok) return;
+      const data = await res.json();
+      const sum = document.getElementById('reportSummary');
+      sum.style.display = 'grid';
+      sum.innerHTML = '<div class="stat"><span>Total Classes</span><strong>' + data.totalClasses + '</strong></div>' +
+        '<div class="stat"><span>Class Average</span><strong>' + data.classAverage + '%</strong></div>' +
+        '<div class="stat"><span>Shortage (&lt;75%)</span><strong>' + data.students.filter(s => s.shortage).length + '</strong></div>';
+
+      document.getElementById('reportTableWrap').innerHTML = data.students.length
+        ? '<table><thead><tr><th>Roll No</th><th>Attended</th><th>Total</th><th>%</th><th>Alert</th></tr></thead><tbody>' +
+          data.students.map(s => '<tr><td><strong>' + s.rollNo + '</strong></td><td>' + s.attended + '</td><td>' + s.total + '</td><td>' + s.percentage + '%</td><td>' +
+            (s.shortage ? '<span class="badge badge-red">SHORTAGE</span>' : '<span class="badge badge-green">OK</span>') + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<p class="empty">No attendance data for ' + code + '.</p>';
+    }
+
     async function generateCodes() {
       const rollNos = document.getElementById('rollNosInput').value;
       const box = document.getElementById('generatedCodesBox');
@@ -871,6 +1419,7 @@ app.get('/dashboard', async (req, res) => {
         .map(c => '<span class="code-pill">' + c.rollNo + ': <strong>' + c.code + '</strong></span>')
         .join(' ');
     }
+
     async function resetDevice(rollNo) {
       if (!confirm('Reset bound device for ' + rollNo + ' and issue a new code?')) return;
       const res = await fetch('/api/admin/rebind/' + encodeURIComponent(rollNo), {
@@ -886,6 +1435,8 @@ app.get('/dashboard', async (req, res) => {
       alert('Device reset for ' + data.rollNo + '. New Enrollment Code: ' + data.code);
       window.location.reload();
     }
+
+    loadSchedule();
   </script>
 </body>
 </html>`;
