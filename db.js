@@ -1,4 +1,4 @@
-const { Pool } = require('pg');
+﻿const { Pool } = require('pg');
 
 const isProductionOrRailway =
   process.env.NODE_ENV === 'production' ||
@@ -138,3 +138,4 @@ module.exports = {
   query: (text, params) => pool.query(text, params),
   initDb
 };
+
