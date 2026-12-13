@@ -305,6 +305,31 @@ app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
   }
 });
 
+// Lookup existing phone binding by ANDROID_ID (for reinstall detection)
+app.get('/api/device/status', async (req, res) => {
+  try {
+    const cleanAndroidId = String(req.query.androidId || '').trim();
+    if (!cleanAndroidId) {
+      return res.status(400).json({ error: 'ANDROID_ID_REQUIRED' });
+    }
+    const existing = await db.query(
+      'SELECT roll_no, status FROM students WHERE android_id = $1 LIMIT 1',
+      [cleanAndroidId]
+    );
+    if (existing.rows.length === 0) {
+      return res.json({ bound: false });
+    }
+    return res.json({
+      bound: true,
+      studentId: existing.rows[0].roll_no,
+      status: existing.rows[0].status
+    });
+  } catch (err) {
+    console.error('Device status error:', err);
+    return res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
 // 0. Issue short-lived hardware attestation challenge nonce
 app.get('/api/device/challenge', (req, res) => {
   const challengeBase64 = crypto.randomBytes(32).toString('base64');
