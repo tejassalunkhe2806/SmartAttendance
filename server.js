@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const db = require('./db');
@@ -236,8 +236,8 @@ app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
       for (let attempt = 0; attempt < 5; attempt++) {
         try {
           await db.query(
-            'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $3 + ' + CODE_TTL_MS + ', 0)',
-            [code, rollNo, now]
+            'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)',
+            [code, rollNo, now, now + CODE_TTL_MS]
           );
           codes.push({ rollNo, code });
           break;
@@ -1174,7 +1174,7 @@ app.get('/dashboard', async (req, res) => {
           <div class="card-head">
             <div>
               <h2>${escapeHtml(session.course_code || 'Session')} <span class="muted">(${escapeHtml(session.session_id)})</span></h2>
-              <p class="meta">Faculty: ${escapeHtml(session.faculty_id || 'FAC01')} • Started: ${escapeHtml(new Date(startedAt).toLocaleString())}</p>
+              <p class="meta">Faculty: ${escapeHtml(session.faculty_id || 'FAC01')} â€¢ Started: ${escapeHtml(new Date(startedAt).toLocaleString())}</p>
             </div>
             <a class="btn" href="${csvUrl}">Download CSV</a>
           </div>
@@ -1276,7 +1276,7 @@ app.get('/dashboard', async (req, res) => {
     <header>
       <div>
         <h1>AttendLock Teacher Portal</h1>
-        <p class="subtitle">${sessions.length} session(s) • ${logsRes.rows.length} check-in(s) • ${studentsRes.rows.length} bound device(s)</p>
+        <p class="subtitle">${sessions.length} session(s) â€¢ ${logsRes.rows.length} check-in(s) â€¢ ${studentsRes.rows.length} bound device(s)</p>
       </div>
       <div class="header-actions">
         <a class="btn" href="/dashboard">Refresh</a>
@@ -1490,7 +1490,7 @@ app.get('/dashboard', async (req, res) => {
     function startProjectorLoops() {
       if (!activeSession) return;
       document.getElementById('liveTitle').textContent = activeSession.courseCode + ' (' + activeSession.sessionId + ')';
-      document.getElementById('liveMeta').textContent = 'Projecting rotating QR • Teacher phone can sync BLE in Live tab';
+      document.getElementById('liveMeta').textContent = 'Projecting rotating QR â€¢ Teacher phone can sync BLE in Live tab';
       document.getElementById('projectorWrap').style.display = 'flex';
       document.getElementById('manualOverrideRow').style.display = 'flex';
       document.getElementById('endClassBtn').style.display = 'inline-block';
@@ -1507,7 +1507,7 @@ app.get('/dashboard', async (req, res) => {
         const syncedNow = Date.now() + clockOffsetMs;
         const slot = Math.floor(syncedNow / 10000);
         const secsLeft = 10 - (Math.floor(syncedNow / 1000) % 10);
-        document.getElementById('qrTimerText').textContent = 'Slot ' + slot + ' • Rotates in ' + secsLeft + 's';
+        document.getElementById('qrTimerText').textContent = 'Slot ' + slot + ' â€¢ Rotates in ' + secsLeft + 's';
         if (slot !== lastSlot) {
           lastSlot = slot;
           const nonce = Math.random().toString(36).slice(2, 8);
@@ -1650,3 +1650,4 @@ db.initDb()
     console.error('Failed to initialize PostgreSQL database:', err);
     process.exit(1);
   });
+
