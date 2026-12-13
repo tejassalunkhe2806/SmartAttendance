@@ -1244,7 +1244,7 @@ function toggleTheme() {
 (function initTheme() {
   const saved = localStorage.getItem("attendlock_theme");
   const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  applyTheme(saved || (prefersDark ? "dark" : "light"));
+  applyTheme(saved || "dark");
 })();
 async function resetAllDatabase() {
   if (!confirm("Delete ALL classes, attendance check-ins, rosters, bound devices, and codes?")) return;
