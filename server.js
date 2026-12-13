@@ -190,6 +190,10 @@ app.post('/api/teacher/logout', (req, res) => {
 
 // Admin: Generate one-time 6-character enrollment codes
 app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
+  req.body = req.body || {};
+  if (!req.body.rollNos) {
+    req.body.rollNos = req.body.rollNumbers || req.body.roll_nos;
+  }
   try {
     const raw = req.body?.rollNos;
     const list = Array.isArray(raw)
