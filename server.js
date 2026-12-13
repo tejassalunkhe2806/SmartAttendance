@@ -235,8 +235,9 @@ app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
       let code = generateEnrollmentCode();
       for (let attempt = 0; attempt < 5; attempt++) {
         try {
-          await db.query(
-            'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)',
+          await db.query('DELETE FROM enrollment_codes WHERE roll_no = $1 OR expires_at <= $2', [rollNo, now]);
+      await db.query(
+        'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)',
             [code, rollNo, now, now + CODE_TTL_MS]
           );
           codes.push({ rollNo, code });
