@@ -166,6 +166,12 @@ function csvCell(value) {
 
 app.get('/', (req, res) => res.redirect('/dashboard'));
 
+(async () => {
+  try {
+    await db.query('ALTER TABLE scheduled_classes ADD COLUMN IF NOT EXISTS duration_minutes INT DEFAULT 60');
+  } catch (_) {}
+})();
+
 app.get('/health', async (req, res) => {
   try {
     await db.query('SELECT 1');
@@ -780,11 +786,18 @@ app.get('/api/courses', requireTeacherAuth, async (req, res) => {
        GROUP BY c.course_code
        ORDER BY c.course_code ASC`
     );
+    const enrollRows = await db.query('SELECT course_code, roll_no FROM course_enrollments ORDER BY roll_no ASC');
+    const byCourse = new Map();
+    for (const er of enrollRows.rows) {
+      if (!byCourse.has(er.course_code)) byCourse.set(er.course_code, []);
+      byCourse.get(er.course_code).push(er.roll_no);
+    }
     res.json({
       courses: rows.map((r) => ({
         courseCode: r.course_code,
         courseName: r.course_name,
         enrolledCount: r.enrolled_count,
+        rollNos: byCourse.get(r.course_code) || [],
         createdAt: Number(r.created_at)
       }))
     });
@@ -796,31 +809,78 @@ app.get('/api/courses', requireTeacherAuth, async (req, res) => {
 
 app.post('/api/schedule', requireTeacherAuth, async (req, res) => {
   try {
-    const { courseCode, topic, classDate, startTime } = req.body || {};
+    const { courseCode, topic, classDate, startTime, durationMinutes, repeatWeekly } = req.body || {};
     const code = String(courseCode || '').trim().toUpperCase();
     const date = String(classDate || '').trim();
     const time = String(startTime || '').trim();
+    const dur = Math.max(15, Math.min(300, Number(durationMinutes) || 60));
     if (!code || !date || !time) {
       return res.status(400).json({ error: 'COURSE_DATE_TIME_REQUIRED' });
     }
-    const scheduleId = `SCH_${Date.now()}`;
     const now = Date.now();
-
     await db.query(
       `INSERT INTO courses (course_code, course_name, created_at)
        VALUES ($1, $1, $2) ON CONFLICT (course_code) DO NOTHING`,
       [code, now]
     );
 
-    await db.query(
-      `INSERT INTO scheduled_classes (schedule_id, course_code, topic, class_date, start_time, status, created_at)
-       VALUES ($1, $2, $3, $4, $5, 'UPCOMING', $6)`,
-      [scheduleId, code, topic || '', date, time, now]
-    );
+    const weeks = repeatWeekly ? 8 : 1;
+    const baseDate = new Date(date + 'T00:00:00');
+    let firstId = '';
 
-    res.json({ scheduleId, courseCode: code, topic: topic || '', classDate: date, startTime: time, status: 'UPCOMING' });
+    for (let w = 0; w < weeks; w++) {
+      const d = new Date(baseDate.getTime() + w * 7 * 86400000);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      const dateStr = `${y}-${m}-${day}`;
+      const scheduleId = `SCH_${now}_${w}`;
+      if (w === 0) firstId = scheduleId;
+      await db.query(
+        `INSERT INTO scheduled_classes (schedule_id, course_code, topic, class_date, start_time, duration_minutes, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'UPCOMING', $7)`,
+        [scheduleId, code, topic || '', dateStr, time, dur, now + w]
+      );
+    }
+
+    res.json({ scheduleId: firstId, courseCode: code, topic: topic || '', classDate: date, startTime: time, durationMinutes: dur, status: 'UPCOMING', createdCount: weeks });
   } catch (err) {
     console.error('Create schedule error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.patch('/api/schedule/:scheduleId', requireTeacherAuth, async (req, res) => {
+  try {
+    const { scheduleId } = req.params;
+    const { classDate, startTime, topic, durationMinutes } = req.body || {};
+    const cur = await db.query('SELECT * FROM scheduled_classes WHERE schedule_id = $1', [scheduleId]);
+    if (cur.rows.length === 0) return res.status(404).json({ error: 'SCHEDULE_NOT_FOUND' });
+    const row = cur.rows[0];
+    const nextDate = classDate ? String(classDate).trim() : row.class_date;
+    const nextTime = startTime ? String(startTime).trim() : row.start_time;
+    const nextTopic = topic !== undefined ? String(topic).trim() : (row.topic || '');
+    const nextDur = durationMinutes ? Number(durationMinutes) : (Number(row.duration_minutes) || 60);
+    await db.query(
+      `UPDATE scheduled_classes
+       SET class_date = $1, start_time = $2, topic = $3, duration_minutes = $4, status = 'UPCOMING'
+       WHERE schedule_id = $5`,
+      [nextDate, nextTime, nextTopic, nextDur, scheduleId]
+    );
+    res.json({ ok: true, scheduleId });
+  } catch (err) {
+    console.error('Update schedule error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.delete('/api/schedule/:scheduleId', requireTeacherAuth, async (req, res) => {
+  try {
+    const { scheduleId } = req.params;
+    await db.query('DELETE FROM scheduled_classes WHERE schedule_id = $1', [scheduleId]);
+    res.json({ ok: true, scheduleId });
+  } catch (err) {
+    console.error('Delete schedule error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
   }
 });
@@ -829,40 +889,57 @@ app.get('/api/schedule', requireTeacherAuth, async (req, res) => {
   try {
     const { rows } = await db.query(
       `SELECT s.schedule_id, s.course_code, s.topic, s.class_date, s.start_time,
+              COALESCE(s.duration_minutes, 60) AS duration_minutes,
               s.status, s.session_id, s.created_at,
               COUNT(a.id)::INT AS attendance_count
        FROM scheduled_classes s
-       LEFT JOIN attendance_records a ON s.session_id = a.session_id
+       LEFT JOIN attendance_records a ON s.session_id = a.session_id AND a.trust_tier <> 'REJECTED'
        GROUP BY s.schedule_id
        ORDER BY s.class_date ASC, s.start_time ASC`
     );
 
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const nowMs = Date.now();
+    const nowLocal = new Date();
+    const todayStr = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
     const upcoming = [];
     const today = [];
     const completed = [];
+    const notHeld = [];
 
     for (const r of rows) {
+      let computedStatus = r.status;
+      const dur = Number(r.duration_minutes) || 60;
+      if (computedStatus === 'UPCOMING') {
+        const startMs = Date.parse(`${r.class_date}T${r.start_time}:00`);
+        if (!Number.isNaN(startMs) && nowMs > startMs + dur * 60000) {
+          computedStatus = 'NOT_HELD';
+        }
+      }
+
       const item = {
         scheduleId: r.schedule_id,
         courseCode: r.course_code,
         topic: r.topic || '',
         classDate: r.class_date,
         startTime: r.start_time,
-        status: r.status,
+        durationMinutes: dur,
+        status: computedStatus,
         sessionId: r.session_id || null,
         attendanceCount: r.attendance_count
       };
-      if (r.status === 'COMPLETED') {
+
+      if (computedStatus === 'COMPLETED') {
         completed.push(item);
-      } else if (r.class_date === todayStr) {
+      } else if (computedStatus === 'NOT_HELD') {
+        notHeld.push(item);
+      } else if (computedStatus === 'LIVE' || r.class_date === todayStr) {
         today.push(item);
       } else {
         upcoming.push(item);
       }
     }
 
-    res.json({ today, upcoming, completed });
+    res.json({ today, upcoming, completed, notHeld, serverTimeMs: nowMs });
   } catch (err) {
     console.error('Get schedule error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
@@ -1010,11 +1087,101 @@ app.post('/api/admin/approve-scan', requireTeacherAuth, async (req, res) => {
   }
 });
 
+app.post('/api/admin/reject-scan', requireTeacherAuth, async (req, res) => {
+  try {
+    const { sessionId, rollNo, reason } = req.body || {};
+    const cleanSession = String(sessionId || '').trim();
+    const cleanRoll = String(rollNo || '').trim().toUpperCase();
+    const rejectReason = String(reason || 'TEACHER_REJECTED').trim();
+    if (!cleanSession || !cleanRoll) {
+      return res.status(400).json({ error: 'SESSION_AND_ROLL_REQUIRED' });
+    }
+    const now = Date.now();
+    await db.query(
+      'UPDATE attendance_records SET trust_tier = $3, flag_reason = $4, synced_at_ms = $5 WHERE session_id = $1 AND roll_no = $2',
+      [cleanSession, cleanRoll, 'REJECTED', rejectReason, now]
+    );
+    res.json({ ok: true, sessionId: cleanSession, rollNo: cleanRoll, trustTier: 'REJECTED' });
+  } catch (err) {
+    console.error('Reject scan error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+app.get('/api/admin/students-overview', requireTeacherAuth, async (req, res) => {
+  try {
+    const now = Date.now();
+    const stuRes = await db.query('SELECT * FROM students');
+    const codeRes = await db.query('SELECT code, roll_no, created_at, expires_at FROM enrollment_codes WHERE expires_at > $1 ORDER BY created_at DESC', [now]);
+    const enrRes = await db.query('SELECT course_code, roll_no FROM course_enrollments');
+
+    const boundMap = new Map();
+    for (const r of stuRes.rows) {
+      boundMap.set(r.roll_no, r);
+    }
+    const codeMap = new Map();
+    for (const c of codeRes.rows) {
+      if (!codeMap.has(c.roll_no)) codeMap.set(c.roll_no, c);
+    }
+    const courseMap = new Map();
+    for (const e of enrRes.rows) {
+      if (!courseMap.has(e.roll_no)) courseMap.set(e.roll_no, []);
+      courseMap.get(e.roll_no).push(e.course_code);
+    }
+
+    const allIds = new Set([...boundMap.keys(), ...codeMap.keys(), ...courseMap.keys()]);
+    const students = [...allIds].sort().map((rollNo) => {
+      const b = boundMap.get(rollNo);
+      const c = codeMap.get(rollNo);
+      const courses = courseMap.get(rollNo) || [];
+      if (b && b.status === 'ACTIVE') {
+        return {
+          rollNo,
+          state: 'BOUND',
+          androidId: b.android_id || '',
+          deviceModel: b.device_model || 'Android device',
+          boundAtMs: Number(b.registered_at || b.created_at || 0),
+          pendingCode: null,
+          expiresAtMs: 0,
+          courses
+        };
+      }
+      if (c) {
+        return {
+          rollNo,
+          state: 'CODE_PENDING',
+          androidId: '',
+          deviceModel: '',
+          boundAtMs: 0,
+          pendingCode: c.code,
+          expiresAtMs: Number(c.expires_at || 0),
+          courses
+        };
+      }
+      return {
+        rollNo,
+        state: 'NOT_ENROLLED',
+        androidId: '',
+        deviceModel: '',
+        boundAtMs: 0,
+        pendingCode: null,
+        expiresAtMs: 0,
+        courses
+      };
+    });
+
+    res.json({ students, serverTimeMs: now });
+  } catch (err) {
+    console.error('Students overview error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
 app.get('/api/analytics/course/:courseCode', requireTeacherAuth, async (req, res) => {
   try {
     const courseCode = String(req.params.courseCode || '').trim().toUpperCase();
     const sessRes = await db.query(
-      `SELECT session_id FROM sessions WHERE course_code = $1`,
+      `SELECT session_id, created_at FROM sessions WHERE course_code = $1 ORDER BY created_at DESC`,
       [courseCode]
     );
     const totalClasses = sessRes.rows.length;
@@ -1025,7 +1192,9 @@ app.get('/api/analytics/course/:courseCode', requireTeacherAuth, async (req, res
     );
 
     const attRes = await db.query(
-      `SELECT a.roll_no, COUNT(DISTINCT a.session_id)::INT AS attended
+      `SELECT a.roll_no,
+              COUNT(DISTINCT CASE WHEN a.trust_tier IN ('VERIFIED','APPROVED_OVERRIDE','MANUAL_OVERRIDE') THEN a.session_id END)::INT AS attended,
+              COUNT(DISTINCT CASE WHEN a.trust_tier IN ('FLAGGED','OFFLINE_FLAGGED') THEN a.session_id END)::INT AS pending_count
        FROM attendance_records a
        INNER JOIN sessions s ON a.session_id = s.session_id
        WHERE s.course_code = $1
@@ -1033,34 +1202,65 @@ app.get('/api/analytics/course/:courseCode', requireTeacherAuth, async (req, res
       [courseCode]
     );
 
-    const attendedMap = new Map(attRes.rows.map((r) => [r.roll_no, r.attended]));
+    const attMap = new Map(attRes.rows.map((r) => [r.roll_no, r]));
     const allRolls = new Set([
       ...enrolledRes.rows.map((r) => r.roll_no),
       ...attRes.rows.map((r) => r.roll_no)
     ]);
 
     const students = [...allRolls].sort().map((rollNo) => {
-      const attended = attendedMap.get(rollNo) || 0;
+      const rec = attMap.get(rollNo);
+      const attended = rec ? rec.attended : 0;
+      const pendingCount = rec ? rec.pending_count : 0;
       const percentage = totalClasses > 0 ? Math.round((attended / totalClasses) * 100) : 0;
       return {
         rollNo,
         attended,
         total: totalClasses,
         percentage,
-        shortage: percentage < 75
+        shortage: percentage < 75,
+        pendingReview: pendingCount > 0
       };
     });
 
     const classAverage = students.length > 0
       ? Math.round(students.reduce((sum, s) => sum + s.percentage, 0) / students.length)
       : 0;
+    const below75Count = students.filter((s) => s.percentage < 75).length;
 
-    res.json({ courseCode, totalClasses, classAverage, students });
+    res.json({ courseCode, totalClasses, classAverage, below75Count, students });
   } catch (err) {
     console.error('Analytics error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
   }
 });
+
+app.get('/api/analytics/course/:courseCode/student/:rollNo', requireTeacherAuth, async (req, res) => {
+  try {
+    const courseCode = String(req.params.courseCode || '').trim().toUpperCase();
+    const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
+    const sessRes = await db.query(
+      `SELECT s.session_id, s.created_at, a.trust_tier, a.flag_reason, a.scan_timestamp_ms
+       FROM sessions s
+       LEFT JOIN attendance_records a ON s.session_id = a.session_id AND a.roll_no = $2
+       WHERE s.course_code = $1
+       ORDER BY s.created_at DESC`,
+      [courseCode, rollNo]
+    );
+    const history = sessRes.rows.map((r) => ({
+      sessionId: r.session_id,
+      startedAtMs: Number(r.created_at),
+      status: r.trust_tier || 'ABSENT',
+      reason: r.flag_reason || '',
+      scanTimestampMs: r.scan_timestamp_ms ? Number(r.scan_timestamp_ms) : null
+    }));
+    res.json({ courseCode, rollNo, history });
+  } catch (err) {
+    console.error('Student history error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
 
 // 6. Live mobile-responsive web dashboard (PIN-gated via teacher_token cookie)
 app.get('/dashboard', async (req, res) => {
@@ -1082,8 +1282,8 @@ app.get('/dashboard', async (req, res) => {
     --border: #e2e8f0;
     --text: #0f172a;
     --muted: #64748b;
-    --accent: #ea580c;
-    --accent-hover: #c2410c;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
     --green: #16a34a;
     --red: #dc2626;
     --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
@@ -1095,8 +1295,8 @@ app.get('/dashboard', async (req, res) => {
     --border: #263244;
     --text: #f1f5f9;
     --muted: #94a3b8;
-    --accent: #f97316;
-    --accent-hover: #ea580c;
+    --accent: #3b82f6;
+    --accent-hover: #3b82f6;
     --green: #22c55e;
     --red: #ef4444;
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
