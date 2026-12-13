@@ -1527,7 +1527,7 @@ app.get('/dashboard', async (req, res) => {
         const data = await res.json();
         document.getElementById('liveRosterWrap').innerHTML = data.records.length
           ? '<table><thead><tr><th>Roll No</th><th>Status</th><th>BLE</th></tr></thead><tbody>' +
-            data.records.slice().reverse().map(r => { const isFlagged = r.status === 'FLAGGED' || r.status === 'OFFLINE_FLAGGED'; const act = isFlagged ? ' <button class="btn btn-sm btn-green" onclick="approveScan(\'' + r.studentId + '\')">Approve</button>' : ''; return '<tr><td><strong>' + r.studentId + '</strong></td><td>' + r.status + act + '</td><td>' + (r.bleVerified ? 'BLE VERIFIED' : 'QR / MANUAL') + '</td></tr>'; }).join('') +
+            data.records.slice().reverse().map(r => { const isFlagged = r.status === 'FLAGGED' || r.status === 'OFFLINE_FLAGGED'; const act = isFlagged ? ' <button class="btn btn-sm btn-green" data-roll="' + r.studentId + '" onclick="approveScan(this.dataset.roll)">Approve</button>' : ''; return '<tr><td><strong>' + r.studentId + '</strong></td><td>' + r.status + act + '</td><td>' + (r.bleVerified ? 'BLE VERIFIED' : 'QR / MANUAL') + '</td></tr>'; }).join('') +
             '</tbody></table>'
           : '<p class="empty">Waiting for student scans...</p>';
       };
