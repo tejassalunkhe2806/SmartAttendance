@@ -260,6 +260,29 @@ app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
 });
 
 // Admin: Reset/rebind a student's device and issue a fresh 6-character code
+// Wipe all previous classes, attendance records, rosters, students, and codes
+app.post('/api/admin/reset-all', requireTeacherAuth, async (req, res) => {
+  try {
+    const tables = [
+      'attendance_records',
+      'sessions',
+      'course_rosters',
+      'students',
+      'enrollment_codes',
+      'rebind_audit_log'
+    ];
+    for (const t of tables) {
+      try {
+        await db.query(`DELETE FROM ${t}`);
+      } catch (_) {}
+    }
+    return res.json({ ok: true, cleared: true });
+  } catch (err) {
+    console.error('Reset all error:', err);
+    return res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
 app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
   try {
     const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
@@ -1075,16 +1098,108 @@ app.get('/dashboard', async (req, res) => {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AttendLock Teacher Login</title>
   <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #F8FAFC; color: #0F172A; }
-    .login-card { width: 100%; max-width: 380px; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(15,23,42,0.08); }
-    h1 { margin: 0 0 6px; font-size: 1.35rem; }
-    p { margin: 0 0 18px; color: #475569; font-size: 0.9rem; }
-    input { width: 100%; padding: 12px 14px; font-size: 1.1rem; letter-spacing: 0.15em; border: 1px solid #CBD5E1; border-radius: 10px; margin-bottom: 12px; }
-    button { width: 100%; padding: 12px; background: #1D4ED8; color: #FFFFFF; border: none; border-radius: 10px; font-size: 1rem; font-weight: 600; cursor: pointer; }
-    button:hover { background: #1E40AF; }
-    .err { color: #DC2626; font-size: 0.88rem; margin-top: 10px; min-height: 20px; }
-  </style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #ea580c;
+    --accent-hover: #c2410c;
+    --green: #16a34a;
+    --red: #dc2626;
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+  [data-theme="dark"] {
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-2: #1e293b;
+    --border: #263244;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #f97316;
+    --accent-hover: #ea580c;
+    --green: #22c55e;
+    --red: #ef4444;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .container, .wrap, main { max-width: 1040px; margin: 0 auto; padding: 24px 18px; }
+  .card, section, .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+  }
+  h1, h2, h3 { margin: 0 0 6px; font-weight: 700; letter-spacing: -0.02em; }
+  p, .sub, .muted { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
+  input, textarea, select {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 14px;
+    outline: none;
+  }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  button, .btn {
+    background: var(--accent);
+    color: #ffffff;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 9px 15px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.15s ease, background 0.15s ease;
+  }
+  button:hover, .btn:hover { background: var(--accent-hover); }
+  .tab, .btn-outline, .btn-secondary {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .tab.active, .btn-primary { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+  .btn-green { background: var(--green); color: #ffffff; }
+  .btn-red, .btn-danger { background: var(--red); color: #ffffff; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th {
+    text-align: left;
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 10px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  td { padding: 11px 8px; border-bottom: 1px solid var(--border); }
+  .code-pill, .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .code-pill:hover { border-color: var(--accent); }
+</style>
 </head>
 <body>
   <form class="login-card" id="loginForm">
@@ -1115,7 +1230,41 @@ app.get('/dashboard', async (req, res) => {
         errMsg.textContent = 'Network error. Please try again.';
       }
     });
-  </script>
+  
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  localStorage.setItem("attendlock_theme", t);
+  const btn = document.getElementById("themeToggleBtn");
+  if (btn) btn.textContent = t === "dark" ? "Light Mode" : "Dark Mode";
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  applyTheme(cur === "dark" ? "light" : "dark");
+}
+(function initTheme() {
+  const saved = localStorage.getItem("attendlock_theme");
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  applyTheme(saved || (prefersDark ? "dark" : "light"));
+})();
+async function resetAllDatabase() {
+  if (!confirm("Delete ALL classes, attendance check-ins, rosters, bound devices, and codes?")) return;
+  const res = await fetch("/api/admin/reset-all", { method: "POST" });
+  if (res.ok) { alert("All database records cleared."); location.reload(); }
+  else { alert("Failed to reset database."); }
+}
+document.addEventListener("click", function(e) {
+  const pill = e.target.closest(".code-pill");
+  if (!pill) return;
+  const txt = pill.textContent.trim();
+  const code = txt.includes(":") ? txt.split(":").pop().trim() : txt;
+  if (navigator.clipboard && code) {
+    navigator.clipboard.writeText(code);
+    const orig = pill.innerHTML;
+    pill.textContent = "Copied " + code;
+    setTimeout(function() { pill.innerHTML = orig; }, 1100);
+  }
+});
+</script>
 </body>
 </html>`;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1295,7 +1444,7 @@ app.get('/dashboard', async (req, res) => {
       </div>
       <div class="header-actions">
         <a class="btn" href="/dashboard">Refresh</a>
-        <button class="btn btn-slate" onclick="logout()">Logout</button>
+        <button id="themeToggleBtn" class="btn-outline" onclick="toggleTheme()">Dark Mode</button> <button class="btn btn-slate" onclick="logout()">Logout</button>
       </div>
     </header>
 
