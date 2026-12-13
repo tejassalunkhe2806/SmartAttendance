@@ -265,43 +265,32 @@ app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
     if (!rollNo) {
       return res.status(400).json({ error: 'ROLL_NO_REQUIRED' });
     }
-
-    const existing = await db.query(
-      'SELECT android_id FROM students WHERE roll_no = $1',
-      [rollNo]
-    );
-    const oldAndroidId = existing.rows[0]?.android_id || null;
+    const existing = await db.query('SELECT android_id FROM students WHERE roll_no = $1 LIMIT 1', [rollNo]);
+    const oldAndroidId = existing.rows.length > 0 ? existing.rows[0].android_id : null;
 
     await db.query('DELETE FROM students WHERE roll_no = $1', [rollNo]);
+    await db.query('DELETE FROM enrollment_codes WHERE roll_no = $1', [rollNo]);
 
     const now = Date.now();
+    const expiresAt = now + CODE_TTL_MS;
+    const newCode = crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
+
     await db.query(
-      `INSERT INTO rebind_audit_log (roll_no, action, old_android_id, reason, created_at)
-       VALUES ($1, 'RESET_DEVICE', $2, $3, $4)`,
-      [rollNo, oldAndroidId, req.body?.reason || 'Teacher dashboard reset', now]
+      'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)',
+      [newCode, rollNo, now, expiresAt]
     );
 
-    let code = generateEnrollmentCode();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        await db.query(
-          'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $3 + ' + CODE_TTL_MS + ', 0)',
-          [code, rollNo, now]
-        );
-        break;
-      } catch (err) {
-        if (err.code === '23505') {
-          code = generateEnrollmentCode();
-        } else {
-          throw err;
-        }
-      }
-    }
+    try {
+      await db.query(
+        'INSERT INTO rebind_audit_log (roll_no, old_android_id, action, created_at) VALUES ($1, $2, $3, $4)',
+        [rollNo, oldAndroidId, 'TEACHER_RESET_REBIND', now]
+      );
+    } catch (_) {}
 
-    res.json({ rollNo, code });
+    return res.json({ ok: true, rollNo, newCode, code: newCode, expiresAt });
   } catch (err) {
     console.error('Rebind error:', err);
-    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+    return res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
   }
 });
 
@@ -1199,7 +1188,7 @@ app.get('/dashboard', async (req, res) => {
           <div class="card-head">
             <div>
               <h2>${escapeHtml(session.course_code || 'Session')} <span class="muted">(${escapeHtml(session.session_id)})</span></h2>
-              <p class="meta">Faculty: ${escapeHtml(session.faculty_id || 'FAC01')} â€¢ Started: ${escapeHtml(new Date(startedAt).toLocaleString())}</p>
+              <p class="meta">Faculty: ${escapeHtml(session.faculty_id || 'FAC01')} &bull; Started: ${escapeHtml(new Date(startedAt).toLocaleString())}</p>
             </div>
             <a class="btn" href="${csvUrl}">Download CSV</a>
           </div>
@@ -1301,7 +1290,7 @@ app.get('/dashboard', async (req, res) => {
     <header>
       <div>
         <h1>AttendLock Teacher Portal</h1>
-        <p class="subtitle">${sessions.length} session(s) â€¢ ${logsRes.rows.length} check-in(s) â€¢ ${studentsRes.rows.length} bound device(s)</p>
+        <p class="subtitle">${sessions.length} session(s) &bull; ${logsRes.rows.length} check-in(s) &bull; ${studentsRes.rows.length} bound device(s)</p>
       </div>
       <div class="header-actions">
         <a class="btn" href="/dashboard">Refresh</a>
@@ -1515,7 +1504,7 @@ app.get('/dashboard', async (req, res) => {
     function startProjectorLoops() {
       if (!activeSession) return;
       document.getElementById('liveTitle').textContent = activeSession.courseCode + ' (' + activeSession.sessionId + ')';
-      document.getElementById('liveMeta').textContent = 'Projecting rotating QR â€¢ Teacher phone can sync BLE in Live tab';
+      document.getElementById('liveMeta').textContent = 'Projecting rotating QR &bull; Teacher phone can sync BLE in Live tab';
       document.getElementById('projectorWrap').style.display = 'flex';
       document.getElementById('manualOverrideRow').style.display = 'flex';
       document.getElementById('endClassBtn').style.display = 'inline-block';
@@ -1532,7 +1521,7 @@ app.get('/dashboard', async (req, res) => {
         const syncedNow = Date.now() + clockOffsetMs;
         const slot = Math.floor(syncedNow / 10000);
         const secsLeft = 10 - (Math.floor(syncedNow / 1000) % 10);
-        document.getElementById('qrTimerText').textContent = 'Slot ' + slot + ' â€¢ Rotates in ' + secsLeft + 's';
+        document.getElementById('qrTimerText').textContent = 'Slot ' + slot + ' &bull; Rotates in ' + secsLeft + 's';
         if (slot !== lastSlot) {
           lastSlot = slot;
           const nonce = Math.random().toString(36).slice(2, 8);
