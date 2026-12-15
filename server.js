@@ -2094,6 +2094,115 @@ document.addEventListener("click", function(e) {
   }
 });
 
+
+// === STUDENT ATTENDANCE SUMMARY & HISTORY ===
+app.get('/api/student/attendance', async (req, res) => {
+  try {
+    const rollNo = String(req.query.rollNo || req.query.studentId || '').trim().toUpperCase();
+    if (!rollNo) {
+      return res.status(400).json({ error: 'ROLL_NO_REQUIRED' });
+    }
+
+    const stuRes = await db.query(
+      'SELECT roll_no, display_name, attestation_verified FROM students WHERE UPPER(roll_no) = $1 LIMIT 1',
+      [rollNo]
+    ).catch(() => ({ rows: [] }));
+
+    const dirRes = await db.query(
+      'SELECT display_name FROM student_directory WHERE UPPER(roll_no) = $1 LIMIT 1',
+      [rollNo]
+    ).catch(() => ({ rows: [] }));
+
+    const displayName = (stuRes.rows[0]?.display_name || dirRes.rows[0]?.display_name || '').trim();
+    const attestationVerified = Boolean(stuRes.rows[0]?.attestation_verified);
+
+    // Find all courses the student is enrolled in OR has attendance records for
+    const coursesRes = await db.query(
+      `SELECT DISTINCT UPPER(course_code) AS course_code, MAX(course_name) AS course_name
+       FROM (
+         SELECT c.course_code, COALESCE(NULLIF(c.course_name, ''), c.course_code) AS course_name
+         FROM courses c
+         JOIN course_enrollments e ON UPPER(e.course_code) = UPPER(c.course_code)
+         WHERE UPPER(e.roll_no) = $1
+         UNION ALL
+         SELECT s.course_code, COALESCE(NULLIF(c2.course_name, ''), s.course_code) AS course_name
+         FROM sessions s
+         JOIN attendance_records a ON a.session_id = s.session_id
+         LEFT JOIN courses c2 ON UPPER(c2.course_code) = UPPER(s.course_code)
+         WHERE UPPER(a.roll_no) = $1
+       ) combined
+       GROUP BY UPPER(course_code)
+       ORDER BY UPPER(course_code) ASC`,
+      [rollNo]
+    );
+
+    const courses = [];
+    let totalAttended = 0;
+    let totalClasses = 0;
+
+    for (const c of coursesRes.rows) {
+      const sessRes = await db.query(
+        'SELECT session_id, created_at, active FROM sessions WHERE UPPER(course_code) = $1 ORDER BY created_at DESC',
+        [c.course_code]
+      );
+      const recRes = await db.query(
+        `SELECT a.session_id, a.trust_tier, a.flag_reason, a.scan_timestamp_ms
+         FROM attendance_records a
+         JOIN sessions s ON s.session_id = a.session_id
+         WHERE UPPER(s.course_code) = $1 AND UPPER(a.roll_no) = $2`,
+        [c.course_code, rollNo]
+      );
+
+      const bySess = new Map(recRes.rows.map((r) => [r.session_id, r]));
+      const history = sessRes.rows.map((s) => {
+        const rec = bySess.get(s.session_id);
+        return {
+          sessionId: s.session_id,
+          startedAtMs: Number(s.created_at || 0),
+          status: rec ? rec.trust_tier : 'ABSENT',
+          reason: rec?.flag_reason || '',
+          scanTimestampMs: rec?.scan_timestamp_ms ? Number(rec.scan_timestamp_ms) : null
+        };
+      });
+
+      const total = sessRes.rows.length;
+      const attended = history.filter((h) =>
+        ['VERIFIED', 'APPROVED_OVERRIDE', 'MANUAL_OVERRIDE'].includes(h.status)
+      ).length;
+      const percentage = total > 0 ? Math.round((attended / total) * 1000) / 10 : 0;
+
+      totalAttended += attended;
+      totalClasses += total;
+
+      courses.push({
+        courseCode: c.course_code,
+        courseName: c.course_name || c.course_code,
+        attended,
+        total,
+        percentage,
+        shortage: total > 0 && percentage < 75.0,
+        history
+      });
+    }
+
+    const overallPercentage = totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 1000) / 10 : 0;
+
+    res.json({
+      rollNo,
+      displayName,
+      bound: stuRes.rows.length > 0,
+      attestationVerified,
+      totalAttended,
+      totalClasses,
+      overallPercentage,
+      courses
+    });
+  } catch (err) {
+    console.error('Student attendance error:', err);
+    res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 
 db.initDb()
