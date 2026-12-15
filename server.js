@@ -656,7 +656,11 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
       if (!session) {
-        results.push({ localId, status: 'REJECTED', reason: 'INVALID_SESSION' });
+        if (isOfflineBool || syncDelayMs > 15000) {
+          results.push({ localId, status: 'SESSION_NOT_SYNCED_YET', reason: 'SESSION_NOT_SYNCED_YET' });
+        } else {
+          results.push({ localId, status: 'REJECTED', reason: 'INVALID_SESSION' });
+        }
         continue;
       }
 
@@ -677,7 +681,7 @@ app.post('/api/attendance/sync', async (req, res) => {
       }
 
       const isLiveArrival = scanSlot >= serverCurrentSlot - 3 && scanSlot <= serverCurrentSlot + 1;
-      if (!isLiveArrival && syncDelayMs > 2 * 60 * 60 * 1000) {
+      if (!isLiveArrival && syncDelayMs > 24 * 60 * 60 * 1000) {
         results.push({ localId, status: 'REJECTED', reason: 'OFFLINE_DEADLINE_EXCEEDED' });
         continue;
       }
@@ -734,7 +738,8 @@ app.post('/api/attendance/sync', async (req, res) => {
 
       let trustTier;
       let flagReason;
-      if (isLiveArrival) {
+      const wasCapturedLiveInClass = Math.abs(scanTs - scanSlot * 10000) <= 60000;
+      if (isLiveArrival || (wasCapturedLiveInClass && bleVerified)) {
         if (bleVerified) {
           trustTier = 'VERIFIED';
           flagReason = null;
@@ -2200,6 +2205,108 @@ app.get('/api/student/attendance', async (req, res) => {
   } catch (err) {
     console.error('Student attendance error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
+  }
+});
+
+
+// === TEACHER OFFLINE DATA SYNC ===
+app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
+  const {
+    courses = [],
+    schedules = [],
+    enrollments = [],
+    sessions = [],
+    endedSessionIds = [],
+    manualMarks = []
+  } = req.body || {};
+
+  const facultyId = req.teacher?.facultyId || 'FAC01';
+  const counts = { courses: 0, schedules: 0, enrollments: 0, sessions: 0, ended: 0, manualMarks: 0 };
+
+  try {
+    for (const c of courses) {
+      const code = String(c.courseCode || '').trim().toUpperCase();
+      if (!code) continue;
+      const name = String(c.courseName || code).trim();
+      await db.query(
+        `INSERT INTO courses (course_code, course_name, faculty_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (course_code) DO UPDATE SET course_name = COALESCE(NULLIF(EXCLUDED.course_name, ''), courses.course_name)`,
+        [code, name, c.facultyId || facultyId]
+      ).catch(() => {});
+      counts.courses++;
+    }
+
+    for (const e of enrollments) {
+      const code = String(e.courseCode || '').trim().toUpperCase();
+      const roll = String(e.rollNo || '').trim().toUpperCase();
+      if (!code || !roll) continue;
+      await db.query(
+        `INSERT INTO course_enrollments (course_code, roll_no)
+         VALUES ($1, $2)
+         ON CONFLICT DO NOTHING`,
+        [code, roll]
+      ).catch(() => {});
+      counts.enrollments++;
+    }
+
+    for (const sch of schedules) {
+      const code = String(sch.courseCode || '').trim().toUpperCase();
+      if (!code) continue;
+      await db.query(
+        `INSERT INTO class_schedules (course_code, day_of_week, start_time, end_time, room, faculty_id)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT DO NOTHING`,
+        [code, Number(sch.dayOfWeek ?? 1), sch.startTime || '09:00', sch.endTime || '10:00', sch.room || '', sch.facultyId || facultyId]
+      ).catch(() => {});
+      counts.schedules++;
+    }
+
+    for (const s of sessions) {
+      const sid = String(s.sessionId || '').trim();
+      const code = String(s.courseCode || '').trim().toUpperCase();
+      const sec = String(s.secretHex || '').trim();
+      if (!sid || !code || !sec) continue;
+      const createdAt = Number(s.createdAtMs || s.createdAt || Date.now());
+      const isActive = Boolean(s.active);
+      await db.query(
+        `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (session_id) DO UPDATE SET active = EXCLUDED.active`,
+        [sid, code, sec, s.mode || 'offline', createdAt, isActive, s.facultyId || facultyId, Number(s.roomLat) || 0, Number(s.roomLng) || 0]
+      );
+      counts.sessions++;
+    }
+
+    for (const endSid of endedSessionIds) {
+      const sid = String(endSid || '').trim();
+      if (!sid) continue;
+      await db.query('UPDATE sessions SET active = FALSE WHERE session_id = $1', [sid]);
+      counts.ended++;
+    }
+
+    for (const m of manualMarks) {
+      const sid = String(m.sessionId || '').trim();
+      const roll = String(m.rollNo || '').trim().toUpperCase();
+      if (!sid || !roll) continue;
+      const ts = Number(m.timestampMs || Date.now());
+      const slot = Math.floor(ts / 10000);
+      await db.query(
+        `INSERT INTO attendance_records (
+           session_id, roll_no, slot_used, scan_timestamp_ms, synced_at_ms,
+           sync_delay_ms, ble_verified, trust_tier, flag_reason, signature_hex,
+           ble_rssi, is_offline_sync
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT DO NOTHING`,
+        [sid, roll, slot, ts, Date.now(), 0, false, 'MANUAL_OVERRIDE', m.reason || 'OFFLINE_MANUAL_MARK', 'offline_manual', null, true]
+      ).catch(() => {});
+      counts.manualMarks++;
+    }
+
+    res.json({ ok: true, synced: counts });
+  } catch (err) {
+    console.error('Teacher offline sync error:', err);
+    res.status(500).json({ error: 'SYNC_ERROR', message: err.message });
   }
 });
 
