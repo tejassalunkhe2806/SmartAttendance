@@ -70,6 +70,24 @@ function computeHmac(secret, message) {
   return crypto.createHmac('sha256', secret).update(message).digest('hex').slice(0, 16);
 }
 
+function getSecretBuffers(secretHex) {
+  const clean = String(secretHex || '').trim();
+  const bufs = [Buffer.from(clean, 'utf8')];
+  if (/^[0-9a-fA-F]+$/.test(clean) && clean.length % 2 === 0) {
+    bufs.push(Buffer.from(clean, 'hex'));
+  }
+  return bufs;
+}
+
+function verifyQrHmac(secretHex, message, providedHmac) {
+  const cleanProvided = String(providedHmac || '').trim().toLowerCase();
+  if (!cleanProvided) return false;
+  return getSecretBuffers(secretHex).some((buf) => {
+    const expected = crypto.createHmac('sha256', buf).update(message).digest('hex').slice(0, 16).toLowerCase();
+    return expected === cleanProvided;
+  });
+}
+
 function generateEnrollmentCode() {
   const bytes = crypto.randomBytes(6);
   let out = '';
@@ -642,8 +660,7 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
 
-      const expectedQrHmac = computeHmac(session.secret_hex, 'QR:' + sessionId + ':' + timeSlot + ':' + nonce);
-      if (qrHmac !== expectedQrHmac) {
+      if (!verifyQrHmac(session.secret_hex, 'QR:' + sessionId + ':' + timeSlot + ':' + nonce, qrHmac)) {
         results.push({ localId, status: 'REJECTED', reason: 'FORGED_QR_TOKEN' });
         continue;
       }
@@ -659,7 +676,7 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
 
-      const isLiveArrival = scanSlot >= serverCurrentSlot - 1 && scanSlot <= serverCurrentSlot;
+      const isLiveArrival = scanSlot >= serverCurrentSlot - 3 && scanSlot <= serverCurrentSlot + 1;
       if (!isLiveArrival && syncDelayMs > 2 * 60 * 60 * 1000) {
         results.push({ localId, status: 'REJECTED', reason: 'OFFLINE_DEADLINE_EXCEEDED' });
         continue;
@@ -696,20 +713,23 @@ app.post('/api/attendance/sync', async (req, res) => {
         continue;
       }
 
-      const secretBuf = Buffer.from(session.secret_hex, 'utf8');
-      const _bleCandidates = new Set();
-        const _qrSlotNum = Number(typeof _qrSegs !== 'undefined' ? _qrSegs[1] : scanSlot);
-        const _bleSlots = [_qrSlotNum, Number(scanSlot), Math.floor(Date.now() / 10000), Math.floor(Date.now() / 5000), Math.floor(Date.now() / 15000), Math.floor(Date.now() / 30000)];
-        const _allBleSlots = Array.from(new Set(_bleSlots.filter(Number.isFinite).flatMap((s) => [s - 2, s - 1, s, s + 1, s + 2])));
-        for (const _k of (typeof secretBufUtf8 !== 'undefined' ? [secretBuf, secretBufUtf8] : [secretBuf])) {
-          for (const _sl of _allBleSlots) {
-            _bleCandidates.add(crypto.createHmac('sha256', _k).update(`BLE:${sessionId}:${_sl}`).digest().subarray(0, 16).toString('hex').toLowerCase());
-          }
+      const bleCandidates = new Set();
+      const candidateSlots = [scanSlot - 2, scanSlot - 1, scanSlot, scanSlot + 1, scanSlot + 2];
+      for (const sBuf of getSecretBuffers(session.secret_hex)) {
+        for (const sl of candidateSlots) {
+          bleCandidates.add(
+            crypto.createHmac('sha256', sBuf)
+              .update(`BLE:${sessionId}:${sl}`)
+              .digest()
+              .subarray(0, 16)
+              .toString('hex')
+              .toLowerCase()
+          );
         }
-        const expectedBleHex = Array.from(_bleCandidates)[0] || '';
+      }
 
       const bleVerified = Boolean(
-        normalizedBleHex.length === 32 && _bleCandidates.has(normalizedBleHex.toLowerCase())
+        normalizedBleHex.length === 32 && bleCandidates.has(normalizedBleHex)
       );
 
       let trustTier;
