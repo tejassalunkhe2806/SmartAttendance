@@ -1,4 +1,4 @@
-﻿const { Pool } = require('pg');
+const { Pool } = require('pg');
 
 const isProductionOrRailway =
   process.env.NODE_ENV === 'production' ||
@@ -23,6 +23,14 @@ async function initDb() {
       android_id TEXT,
       status TEXT DEFAULT 'ACTIVE',
       registered_at BIGINT NOT NULL
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS student_directory (
+      roll_no TEXT PRIMARY KEY,
+      display_name TEXT,
+      updated_at BIGINT
     )
   `);
 
@@ -54,12 +62,15 @@ async function initDb() {
     )
   `);
 
-  // Backward-compatible columns for geofencing, faculty metadata, and RSSI diagnostics
   await pool.query(`
     ALTER TABLE sessions
       ADD COLUMN IF NOT EXISTS faculty_id TEXT DEFAULT 'FAC01',
       ADD COLUMN IF NOT EXISTS room_lat DOUBLE PRECISION DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS room_lng DOUBLE PRECISION DEFAULT 0
+      ADD COLUMN IF NOT EXISTS room_lng DOUBLE PRECISION DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS topic TEXT,
+      ADD COLUMN IF NOT EXISTS duration_minutes INT DEFAULT 60,
+      ADD COLUMN IF NOT EXISTS ended_at_ms BIGINT,
+      ADD COLUMN IF NOT EXISTS started_offline BOOLEAN DEFAULT FALSE
   `);
 
   await pool.query(`
@@ -68,7 +79,6 @@ async function initDb() {
       ADD COLUMN IF NOT EXISTS is_offline_sync BOOLEAN DEFAULT FALSE
   `);
 
-  // Allow resetting a student's bound device without breaking historical attendance_records
   await pool.query(`
     ALTER TABLE attendance_records
       DROP CONSTRAINT IF EXISTS attendance_records_roll_no_fkey
@@ -89,7 +99,7 @@ async function initDb() {
   );
 
   await pool.query(
-    'ALTER TABLE students ADD COLUMN IF NOT EXISTS attestation_cert_chain TEXT, ADD COLUMN IF NOT EXISTS attestation_verified BOOLEAN DEFAULT FALSE'
+    'ALTER TABLE students ADD COLUMN IF NOT EXISTS attestation_cert_chain TEXT, ADD COLUMN IF NOT EXISTS attestation_verified BOOLEAN DEFAULT FALSE, ADD COLUMN IF NOT EXISTS display_name TEXT'
   );
 
   await pool.query(`
@@ -111,6 +121,10 @@ async function initDb() {
     )
   `);
 
+  await pool.query(
+    "ALTER TABLE courses ADD COLUMN IF NOT EXISTS faculty_id TEXT DEFAULT 'FAC01'"
+  );
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS course_enrollments (
       course_code TEXT NOT NULL,
@@ -131,6 +145,15 @@ async function initDb() {
       created_at BIGINT NOT NULL
     )
   `);
+
+  await pool.query(`
+    ALTER TABLE scheduled_classes
+      ADD COLUMN IF NOT EXISTS duration_minutes INT DEFAULT 60,
+      ADD COLUMN IF NOT EXISTS day_of_week INT,
+      ADD COLUMN IF NOT EXISTS end_time TEXT,
+      ADD COLUMN IF NOT EXISTS room TEXT,
+      ADD COLUMN IF NOT EXISTS faculty_id TEXT DEFAULT 'FAC01'
+  `);
 }
 
 module.exports = {
@@ -138,5 +161,3 @@ module.exports = {
   query: (text, params) => pool.query(text, params),
   initDb
 };
-
-

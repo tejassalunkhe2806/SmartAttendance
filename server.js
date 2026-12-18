@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const db = require('./db');
@@ -16,6 +16,33 @@ const MAX_LOGIN_ATTEMPTS = 5;
 const LOGIN_LOCKOUT_MS = 10 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 const loginAttempts = new Map();
+const APP_GITHUB_REPO = process.env.APP_GITHUB_REPO || 'tejassalunkhe2806/AttendLock-App';
+let appLatestCache = { data: null, fetchedAt: 0 };
+
+async function isStudentEnrolledForCourse(courseCode, rollNo) {
+  const code = String(courseCode || '').trim().toUpperCase();
+  const roll = String(rollNo || '').trim().toUpperCase();
+  if (!code || !roll) return false;
+  const totalRes = await db.query(
+    'SELECT COUNT(*)::INT AS cnt FROM course_enrollments WHERE UPPER(course_code) = $1',
+    [code]
+  );
+  if ((totalRes.rows[0]?.cnt || 0) === 0) return true;
+  const matchRes = await db.query(
+    'SELECT 1 FROM course_enrollments WHERE UPPER(course_code) = $1 AND UPPER(roll_no) = $2 LIMIT 1',
+    [code, roll]
+  );
+  return matchRes.rows.length > 0;
+}
+
+async function getResetCount(rollNo) {
+  const res = await db.query(
+    `SELECT COUNT(*)::INT AS cnt FROM rebind_audit_log
+     WHERE UPPER(roll_no) = $1 AND action = 'TEACHER_RESET_REBIND'`,
+    [String(rollNo || '').trim().toUpperCase()]
+  ).catch(() => ({ rows: [{ cnt: 0 }] }));
+  return res.rows[0]?.cnt || 0;
+}
 
 function signChallengeToken(challengeBase64) {
   const exp = Date.now() + 5 * 60 * 1000;
@@ -184,18 +211,58 @@ function csvCell(value) {
 
 app.get('/', (req, res) => res.redirect('/dashboard'));
 
-(async () => {
-  try {
-    await db.query('ALTER TABLE scheduled_classes ADD COLUMN IF NOT EXISTS duration_minutes INT DEFAULT 60');
-  } catch (_) {}
-})();
-
 app.get('/health', async (req, res) => {
   try {
     await db.query('SELECT 1');
     res.json({ status: 'OK', db: 'connected', serverTimeMs: Date.now() });
   } catch (err) {
     res.status(500).json({ status: 'ERROR', error: err.message, serverTimeMs: Date.now() });
+  }
+});
+
+app.get('/api/app/latest', async (req, res) => {
+  const empty = {
+    versionCode: 0,
+    versionName: '',
+    apkUrl: '',
+    sha256: '',
+    minSupportedVersionCode: 0,
+    releaseNotes: ''
+  };
+  if (process.env.APP_VERSION_CODE && process.env.APP_APK_URL) {
+    return res.json({
+      versionCode: Number(process.env.APP_VERSION_CODE) || 0,
+      versionName: String(process.env.APP_VERSION_NAME || ''),
+      apkUrl: String(process.env.APP_APK_URL || ''),
+      sha256: String(process.env.APP_APK_SHA256 || '').trim().toLowerCase(),
+      minSupportedVersionCode: Number(process.env.APP_MIN_VERSION_CODE) || 0,
+      releaseNotes: String(process.env.APP_RELEASE_NOTES || '')
+    });
+  }
+  const now = Date.now();
+  if (appLatestCache.data && now - appLatestCache.fetchedAt < 5 * 60 * 1000) {
+    return res.json(appLatestCache.data);
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const url = `https://github.com/${APP_GITHUB_REPO}/releases/latest/download/latest.json`;
+    const r = await fetch(url, { signal: ctrl.signal, redirect: 'follow' });
+    clearTimeout(timer);
+    if (!r.ok) return res.json(appLatestCache.data || empty);
+    const raw = await r.json();
+    const data = {
+      versionCode: Number(raw.versionCode) || 0,
+      versionName: String(raw.versionName || ''),
+      apkUrl: String(raw.apkUrl || ''),
+      sha256: String(raw.sha256 || '').trim().toLowerCase(),
+      minSupportedVersionCode: Number(raw.minSupportedVersionCode) || 0,
+      releaseNotes: String(raw.releaseNotes || '')
+    };
+    appLatestCache = { data, fetchedAt: now };
+    return res.json(data);
+  } catch {
+    return res.json(appLatestCache.data || empty);
   }
 });
 
@@ -241,7 +308,7 @@ app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
         'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)',
             [code, rollNo, now, now + CODE_TTL_MS]
           );
-          codes.push({ rollNo, code });
+          codes.push({ rollNo, code, expiresAtMs: now + CODE_TTL_MS });
           break;
         } catch (err) {
           if (err.code === '23505') {
@@ -253,7 +320,7 @@ app.post('/api/admin/codes', requireTeacherAuth, async (req, res) => {
       }
     }
 
-    res.json({ codes });
+    res.json({ codes, expiresAtMs: now + CODE_TTL_MS });
   } catch (err) {
     console.error('Generate codes error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
@@ -266,8 +333,10 @@ app.post('/api/admin/reset-all', requireTeacherAuth, async (req, res) => {
   try {
     const tables = [
       'attendance_records',
+      'scheduled_classes',
       'sessions',
-      'course_rosters',
+      'course_enrollments',
+      'courses',
       'students',
       'enrollment_codes',
       'rebind_audit_log'
@@ -298,7 +367,7 @@ app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
 
     const now = Date.now();
     const expiresAt = now + CODE_TTL_MS;
-    const newCode = crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
+    const newCode = generateEnrollmentCode();
 
     await db.query(
       'INSERT INTO enrollment_codes (code, roll_no, created_at, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)',
@@ -307,12 +376,13 @@ app.post('/api/admin/rebind/:rollNo', requireTeacherAuth, async (req, res) => {
 
     try {
       await db.query(
-        'INSERT INTO rebind_audit_log (roll_no, old_android_id, action, created_at) VALUES ($1, $2, $3, $4)',
-        [rollNo, oldAndroidId, 'TEACHER_RESET_REBIND', now]
+        'INSERT INTO rebind_audit_log (roll_no, old_android_id, action, reason, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [rollNo, oldAndroidId, 'TEACHER_RESET_REBIND', String(req.body?.reason || 'TEACHER_RESET'), now]
       );
     } catch (_) {}
 
-    return res.json({ ok: true, rollNo, newCode, code: newCode, expiresAt });
+    const resetCount = await getResetCount(rollNo);
+    return res.json({ ok: true, rollNo, newCode, code: newCode, expiresAt, expiresAtMs: expiresAt, resetCount });
   } catch (err) {
     console.error('Rebind error:', err);
     return res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
@@ -327,7 +397,12 @@ app.get('/api/device/status', async (req, res) => {
       return res.status(400).json({ error: 'ANDROID_ID_REQUIRED' });
     }
     const existing = await db.query(
-      'SELECT roll_no, status FROM students WHERE android_id = $1 LIMIT 1',
+      `SELECT s.roll_no, s.status,
+              COALESCE(NULLIF(s.display_name, ''), d.display_name, '') AS display_name,
+              COALESCE(s.attestation_verified, FALSE) AS attestation_verified
+       FROM students s
+       LEFT JOIN student_directory d ON UPPER(d.roll_no) = UPPER(s.roll_no)
+       WHERE s.android_id = $1 LIMIT 1`,
       [cleanAndroidId]
     );
     if (existing.rows.length === 0) {
@@ -336,7 +411,9 @@ app.get('/api/device/status', async (req, res) => {
     return res.json({
       bound: true,
       studentId: existing.rows[0].roll_no,
-      status: existing.rows[0].status
+      status: existing.rows[0].status,
+      displayName: existing.rows[0].display_name || '',
+      attestationVerified: Boolean(existing.rows[0].attestation_verified)
     });
   } catch (err) {
     console.error('Device status error:', err);
@@ -454,8 +531,14 @@ app.post('/api/device/register', async (req, res) => {
       [now, cleanAndroidId, normalizedCode]
     );
 
+    const dirRow = await db.query(
+      'SELECT display_name FROM student_directory WHERE UPPER(roll_no) = $1 LIMIT 1',
+      [normalizedId]
+    ).catch(() => ({ rows: [] }));
+    const displayName = String(dirRow.rows[0]?.display_name || '').trim();
+
     await db.query(
-      'INSERT INTO students (roll_no, public_key_pem, device_model, android_id, status, registered_at, attestation_cert_chain, attestation_verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+      'INSERT INTO students (roll_no, public_key_pem, device_model, android_id, status, registered_at, attestation_cert_chain, attestation_verified, display_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
       [
         normalizedId,
         pubKey,
@@ -464,11 +547,17 @@ app.post('/api/device/register', async (req, res) => {
         'ACTIVE',
         now,
         JSON.stringify(attestationChain),
-        attest.hardwareAttested
+        attest.hardwareAttested,
+        displayName || null
       ]
     );
 
-    res.json({ status: 'BOUND', studentId: normalizedId });
+    res.json({
+      status: 'BOUND',
+      studentId: normalizedId,
+      displayName,
+      attestationVerified: Boolean(attest.hardwareAttested)
+    });
   } catch (err) {
     console.error('Register error:', err);
     res.status(500).json({ error: 'DATABASE_ERROR', message: err.message });
@@ -478,20 +567,22 @@ app.post('/api/device/register', async (req, res) => {
 // 2. Teacher starts a class session (protected)
 app.post('/api/session/start', requireTeacherAuth, async (req, res) => {
   try {
-    const { courseCode, facultyId, roomLat, roomLng, mode } = req.body;
+    const { courseCode, facultyId, roomLat, roomLng, mode, topic, durationMinutes } = req.body || {};
     const cleanCourse = (courseCode || 'CS101').trim().toUpperCase();
     const cleanFaculty = facultyId || req.teacher?.facultyId || 'FAC01';
     const cleanLat = Number(roomLat) || 0;
     const cleanLng = Number(roomLng) || 0;
     const cleanMode = mode || 'mobile';
+    const cleanTopic = String(topic || '').trim();
+    const cleanDur = Math.max(15, Math.min(300, Number(durationMinutes) || 60));
     const createdAt = Date.now();
     const sessionId = `${cleanCourse}_${createdAt}`;
     const sessionSecret = crypto.randomBytes(24).toString('hex');
 
     await db.query(
-      `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng)
-       VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8)`,
-      [sessionId, cleanCourse, sessionSecret, cleanMode, createdAt, cleanFaculty, cleanLat, cleanLng]
+      `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng, topic, duration_minutes)
+       VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10)`,
+      [sessionId, cleanCourse, sessionSecret, cleanMode, createdAt, cleanFaculty, cleanLat, cleanLng, cleanTopic || null, cleanDur]
     );
 
     res.json({
@@ -646,7 +737,7 @@ app.post('/api/attendance/sync', async (req, res) => {
       const device = deviceRes.rows[0];
 
       const sessionRes = await db.query(
-        'SELECT session_id, secret_hex, created_at, active, room_lat, room_lng FROM sessions WHERE session_id = $1',
+        'SELECT session_id, course_code, secret_hex, created_at, active, ended_at_ms, room_lat, room_lng FROM sessions WHERE session_id = $1',
         [sessionId]
       );
       const session = sessionRes.rows[0];
@@ -714,6 +805,20 @@ app.post('/api/attendance/sync', async (req, res) => {
 
       if (!isSigValid) {
         results.push({ localId, status: 'REJECTED', reason: 'HARDWARE_SIGNATURE_MISMATCH' });
+        continue;
+      }
+
+      if (!session.active) {
+        const endedAt = session.ended_at_ms ? Number(session.ended_at_ms) : 0;
+        if ((endedAt > 0 && scanTs > endedAt + 15000) || (endedAt === 0 && isLiveArrival)) {
+          results.push({ localId, status: 'REJECTED', reason: 'SESSION_ENDED' });
+          continue;
+        }
+      }
+
+      const enrolled = await isStudentEnrolledForCourse(session.course_code, normalizedStudent);
+      if (!enrolled) {
+        results.push({ localId, status: 'REJECTED', reason: 'NOT_ENROLLED_IN_COURSE' });
         continue;
       }
 
@@ -1070,7 +1175,7 @@ app.post('/api/schedule/:scheduleId/start', requireTeacherAuth, async (req, res)
   try {
     const { scheduleId } = req.params;
     const schedRes = await db.query(
-      'SELECT schedule_id, course_code FROM scheduled_classes WHERE schedule_id = $1',
+      'SELECT schedule_id, course_code, topic, COALESCE(duration_minutes, 60) AS duration_minutes FROM scheduled_classes WHERE schedule_id = $1',
       [scheduleId]
     );
     if (schedRes.rows.length === 0) {
@@ -1078,15 +1183,17 @@ app.post('/api/schedule/:scheduleId/start', requireTeacherAuth, async (req, res)
     }
 
     const courseCode = schedRes.rows[0].course_code;
+    const schedTopic = schedRes.rows[0].topic || null;
+    const schedDur = Number(schedRes.rows[0].duration_minutes) || 60;
     const startedAtMs = Date.now();
     const sessionId = `${courseCode}_${startedAtMs}`;
     const sessionSecret = crypto.randomBytes(24).toString('hex');
     const facultyId = req.teacher?.facultyId || 'FAC01';
 
     await db.query(
-      `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng)
-       VALUES ($1, $2, $3, 'projector', $4, TRUE, $5, 0, 0)`,
-      [sessionId, courseCode, sessionSecret, startedAtMs, facultyId]
+      `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng, topic, duration_minutes)
+       VALUES ($1, $2, $3, 'projector', $4, TRUE, $5, 0, 0, $6, $7)`,
+      [sessionId, courseCode, sessionSecret, startedAtMs, facultyId, schedTopic, schedDur]
     );
 
     await db.query(
@@ -1132,7 +1239,10 @@ app.get('/api/sessions/active', requireTeacherAuth, async (req, res) => {
 app.post('/api/session/:sessionId/end', requireTeacherAuth, async (req, res) => {
   try {
     const { sessionId } = req.params;
-    await db.query('UPDATE sessions SET active = FALSE WHERE session_id = $1', [sessionId]);
+    await db.query(
+      'UPDATE sessions SET active = FALSE, ended_at_ms = COALESCE(ended_at_ms, $2) WHERE session_id = $1',
+      [sessionId, Date.now()]
+    );
     await db.query(
       `UPDATE scheduled_classes SET status = 'COMPLETED' WHERE session_id = $1`,
       [sessionId]
@@ -1152,6 +1262,21 @@ app.post('/api/admin/manual-mark', requireTeacherAuth, async (req, res) => {
     const flagReason = String(reason || 'TEACHER_OVERRIDE').trim() || 'TEACHER_OVERRIDE';
     if (!cleanSession || !cleanRoll) {
       return res.status(400).json({ error: 'SESSION_AND_ROLL_REQUIRED' });
+    }
+
+    const sessRes = await db.query(
+      'SELECT course_code FROM sessions WHERE session_id = $1 LIMIT 1',
+      [cleanSession]
+    );
+    if (sessRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Session not found.' });
+    }
+    const sessCourse = sessRes.rows[0].course_code;
+    const enrolled = await isStudentEnrolledForCourse(sessCourse, cleanRoll);
+    if (!enrolled) {
+      return res.status(403).json({
+        error: `Student ${cleanRoll} is not enrolled in ${sessCourse}. Add them to the course roster first.`
+      });
     }
 
     const now = Date.now();
@@ -1232,58 +1357,84 @@ app.get('/api/admin/students-overview', requireTeacherAuth, async (req, res) => 
   try {
     const now = Date.now();
     const stuRes = await db.query('SELECT * FROM students');
-    const codeRes = await db.query('SELECT code, roll_no, created_at, expires_at FROM enrollment_codes WHERE expires_at > $1 ORDER BY created_at DESC', [now]);
+    const dirRes = await db.query('SELECT roll_no, display_name FROM student_directory').catch(() => ({ rows: [] }));
+    const codeRes = await db.query(
+      'SELECT code, roll_no, created_at, expires_at FROM enrollment_codes WHERE used_at IS NULL ORDER BY created_at DESC'
+    );
     const enrRes = await db.query('SELECT course_code, roll_no FROM course_enrollments');
+    const resetRes = await db.query(
+      `SELECT UPPER(roll_no) AS roll_no, COUNT(*)::INT AS cnt
+       FROM rebind_audit_log
+       WHERE action = 'TEACHER_RESET_REBIND'
+       GROUP BY UPPER(roll_no)`
+    ).catch(() => ({ rows: [] }));
 
     const boundMap = new Map();
-    for (const r of stuRes.rows) {
-      boundMap.set(r.roll_no, r);
-    }
+    for (const r of stuRes.rows) boundMap.set(String(r.roll_no).toUpperCase(), r);
+    const dirMap = new Map();
+    for (const d of dirRes.rows) dirMap.set(String(d.roll_no).toUpperCase(), d.display_name || '');
     const codeMap = new Map();
     for (const c of codeRes.rows) {
-      if (!codeMap.has(c.roll_no)) codeMap.set(c.roll_no, c);
+      const k = String(c.roll_no).toUpperCase();
+      if (!codeMap.has(k)) codeMap.set(k, c);
     }
     const courseMap = new Map();
     for (const e of enrRes.rows) {
-      if (!courseMap.has(e.roll_no)) courseMap.set(e.roll_no, []);
-      courseMap.get(e.roll_no).push(e.course_code);
+      const k = String(e.roll_no).toUpperCase();
+      if (!courseMap.has(k)) courseMap.set(k, []);
+      courseMap.get(k).push(e.course_code);
     }
+    const resetMap = new Map();
+    for (const rr of resetRes.rows) resetMap.set(rr.roll_no, rr.cnt);
 
     const allIds = new Set([...boundMap.keys(), ...codeMap.keys(), ...courseMap.keys()]);
     const students = [...allIds].sort().map((rollNo) => {
       const b = boundMap.get(rollNo);
       const c = codeMap.get(rollNo);
       const courses = courseMap.get(rollNo) || [];
+      const displayName = String(b?.display_name || dirMap.get(rollNo) || '').trim();
+      const resetCount = resetMap.get(rollNo) || 0;
       if (b && b.status === 'ACTIVE') {
         return {
           rollNo,
+          displayName,
           state: 'BOUND',
           androidId: b.android_id || '',
           deviceModel: b.device_model || 'Android device',
           boundAtMs: Number(b.registered_at || b.created_at || 0),
+          attestationVerified: Boolean(b.attestation_verified),
+          resetCount,
           pendingCode: null,
           expiresAtMs: 0,
           courses
         };
       }
       if (c) {
+        const expMs = Number(c.expires_at || 0);
+        const isExpired = expMs > 0 && now > expMs;
         return {
           rollNo,
-          state: 'CODE_PENDING',
+          displayName,
+          state: isExpired ? 'EXPIRED' : 'CODE_PENDING',
           androidId: '',
           deviceModel: '',
           boundAtMs: 0,
-          pendingCode: c.code,
-          expiresAtMs: Number(c.expires_at || 0),
+          attestationVerified: false,
+          resetCount,
+          pendingCode: isExpired ? null : c.code,
+          expiresAtMs: expMs,
           courses
         };
       }
       return {
         rollNo,
+        displayName,
         state: 'NOT_ENROLLED',
         androidId: '',
         deviceModel: '',
         boundAtMs: 0,
+        attestationVerified: false,
+        resetCount,
         pendingCode: null,
         expiresAtMs: 0,
         courses
@@ -1360,8 +1511,12 @@ app.get('/api/analytics/course/:courseCode/student/:rollNo', requireTeacherAuth,
     const courseCode = String(req.params.courseCode || '').trim().toUpperCase();
     const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
     const sessRes = await db.query(
-      `SELECT s.session_id, s.created_at, a.trust_tier, a.flag_reason, a.scan_timestamp_ms
+      `SELECT s.session_id, s.created_at,
+              COALESCE(NULLIF(s.topic, ''), sc.topic, '') AS topic,
+              COALESCE(s.duration_minutes, sc.duration_minutes, 60) AS duration_minutes,
+              a.trust_tier, a.flag_reason, a.scan_timestamp_ms
        FROM sessions s
+       LEFT JOIN scheduled_classes sc ON sc.session_id = s.session_id
        LEFT JOIN attendance_records a ON s.session_id = a.session_id AND a.roll_no = $2
        WHERE s.course_code = $1
        ORDER BY s.created_at DESC`,
@@ -1372,7 +1527,9 @@ app.get('/api/analytics/course/:courseCode/student/:rollNo', requireTeacherAuth,
       startedAtMs: Number(r.created_at),
       status: r.trust_tier || 'ABSENT',
       reason: r.flag_reason || '',
-      scanTimestampMs: r.scan_timestamp_ms ? Number(r.scan_timestamp_ms) : null
+      scanTimestampMs: r.scan_timestamp_ms ? Number(r.scan_timestamp_ms) : null,
+      topic: r.topic || null,
+      durationMinutes: Number(r.duration_minutes) || 60
     }));
     res.json({ courseCode, rollNo, history });
   } catch (err) {
@@ -2147,7 +2304,13 @@ app.get('/api/student/attendance', async (req, res) => {
 
     for (const c of coursesRes.rows) {
       const sessRes = await db.query(
-        'SELECT session_id, created_at, active FROM sessions WHERE UPPER(course_code) = $1 ORDER BY created_at DESC',
+        `SELECT s.session_id, s.created_at, s.active,
+                COALESCE(NULLIF(s.topic, ''), sc.topic, '') AS topic,
+                COALESCE(s.duration_minutes, sc.duration_minutes, 60) AS duration_minutes
+         FROM sessions s
+         LEFT JOIN scheduled_classes sc ON sc.session_id = s.session_id
+         WHERE UPPER(s.course_code) = $1
+         ORDER BY s.created_at DESC`,
         [c.course_code]
       );
       const recRes = await db.query(
@@ -2166,7 +2329,9 @@ app.get('/api/student/attendance', async (req, res) => {
           startedAtMs: Number(s.created_at || 0),
           status: rec ? rec.trust_tier : 'ABSENT',
           reason: rec?.flag_reason || '',
-          scanTimestampMs: rec?.scan_timestamp_ms ? Number(rec.scan_timestamp_ms) : null
+          scanTimestampMs: rec?.scan_timestamp_ms ? Number(rec.scan_timestamp_ms) : null,
+          topic: s.topic || null,
+          durationMinutes: Number(s.duration_minutes) || 60
         };
       });
 
@@ -2222,6 +2387,8 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
 
   const facultyId = req.teacher?.facultyId || 'FAC01';
   const counts = { courses: 0, schedules: 0, enrollments: 0, sessions: 0, ended: 0, manualMarks: 0 };
+  const warnings = [];
+  const now = Date.now();
 
   try {
     for (const c of courses) {
@@ -2229,11 +2396,13 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
       if (!code) continue;
       const name = String(c.courseName || code).trim();
       await db.query(
-        `INSERT INTO courses (course_code, course_name, faculty_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (course_code) DO UPDATE SET course_name = COALESCE(NULLIF(EXCLUDED.course_name, ''), courses.course_name)`,
-        [code, name, c.facultyId || facultyId]
-      ).catch(() => {});
+        `INSERT INTO courses (course_code, course_name, created_at, faculty_id)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (course_code) DO UPDATE
+         SET course_name = COALESCE(NULLIF(EXCLUDED.course_name, ''), courses.course_name),
+             faculty_id = COALESCE(NULLIF(EXCLUDED.faculty_id, ''), courses.faculty_id)`,
+        [code, name, now, c.facultyId || facultyId]
+      );
       counts.courses++;
     }
 
@@ -2246,19 +2415,44 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
          VALUES ($1, $2)
          ON CONFLICT DO NOTHING`,
         [code, roll]
-      ).catch(() => {});
+      );
       counts.enrollments++;
     }
 
-    for (const sch of schedules) {
+    const todayIso = new Date(now).toISOString().slice(0, 10);
+    for (let i = 0; i < schedules.length; i++) {
+      const sch = schedules[i];
       const code = String(sch.courseCode || '').trim().toUpperCase();
       if (!code) continue;
+      const schedId = String(sch.scheduleId || `SCH_OFF_${now}_${i}_${code}`).trim();
+      const classDate = String(sch.classDate || todayIso).trim();
+      const startTime = String(sch.startTime || '09:00').trim();
+      const durationMinutes = Math.max(15, Math.min(300, Number(sch.durationMinutes) || 60));
       await db.query(
-        `INSERT INTO class_schedules (course_code, day_of_week, start_time, end_time, room, faculty_id)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT DO NOTHING`,
-        [code, Number(sch.dayOfWeek ?? 1), sch.startTime || '09:00', sch.endTime || '10:00', sch.room || '', sch.facultyId || facultyId]
-      ).catch(() => {});
+        `INSERT INTO courses (course_code, course_name, created_at, faculty_id)
+         VALUES ($1, $1, $2, $3) ON CONFLICT (course_code) DO NOTHING`,
+        [code, now, sch.facultyId || facultyId]
+      );
+      await db.query(
+        `INSERT INTO scheduled_classes (
+           schedule_id, course_code, topic, class_date, start_time,
+           duration_minutes, status, created_at, day_of_week, end_time, room, faculty_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'UPCOMING', $7, $8, $9, $10, $11)
+         ON CONFLICT (schedule_id) DO NOTHING`,
+        [
+          schedId,
+          code,
+          String(sch.topic || '').trim(),
+          classDate,
+          startTime,
+          durationMinutes,
+          now + i,
+          Number(sch.dayOfWeek ?? 1),
+          String(sch.endTime || startTime),
+          String(sch.room || ''),
+          sch.facultyId || facultyId
+        ]
+      );
       counts.schedules++;
     }
 
@@ -2267,13 +2461,32 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
       const code = String(s.courseCode || '').trim().toUpperCase();
       const sec = String(s.secretHex || '').trim();
       if (!sid || !code || !sec) continue;
-      const createdAt = Number(s.createdAtMs || s.createdAt || Date.now());
+      const createdAt = Number(s.createdAtMs || s.createdAt || now);
       const isActive = Boolean(s.active);
+      const endedAt = s.endedAtMs ? Number(s.endedAtMs) : null;
       await db.query(
-        `INSERT INTO sessions (session_id, course_code, secret_hex, mode, created_at, active, faculty_id, room_lat, room_lng)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (session_id) DO UPDATE SET active = EXCLUDED.active`,
-        [sid, code, sec, s.mode || 'offline', createdAt, isActive, s.facultyId || facultyId, Number(s.roomLat) || 0, Number(s.roomLng) || 0]
+        `INSERT INTO sessions (
+           session_id, course_code, secret_hex, mode, created_at, active,
+           faculty_id, room_lat, room_lng, topic, duration_minutes, ended_at_ms, started_offline
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (session_id) DO UPDATE
+         SET active = CASE WHEN EXCLUDED.active = FALSE THEN FALSE ELSE sessions.active END,
+             ended_at_ms = COALESCE(sessions.ended_at_ms, EXCLUDED.ended_at_ms)`,
+        [
+          sid,
+          code,
+          sec,
+          s.mode || 'offline',
+          createdAt,
+          isActive,
+          s.facultyId || facultyId,
+          Number(s.roomLat) || 0,
+          Number(s.roomLng) || 0,
+          String(s.topic || '').trim() || null,
+          Number(s.durationMinutes) || 60,
+          endedAt,
+          s.startedOffline !== false
+        ]
       );
       counts.sessions++;
     }
@@ -2281,7 +2494,14 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
     for (const endSid of endedSessionIds) {
       const sid = String(endSid || '').trim();
       if (!sid) continue;
-      await db.query('UPDATE sessions SET active = FALSE WHERE session_id = $1', [sid]);
+      await db.query(
+        'UPDATE sessions SET active = FALSE, ended_at_ms = COALESCE(ended_at_ms, $2) WHERE session_id = $1',
+        [sid, now]
+      );
+      await db.query(
+        `UPDATE scheduled_classes SET status = 'COMPLETED' WHERE session_id = $1`,
+        [sid]
+      );
       counts.ended++;
     }
 
@@ -2289,7 +2509,20 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
       const sid = String(m.sessionId || '').trim();
       const roll = String(m.rollNo || '').trim().toUpperCase();
       if (!sid || !roll) continue;
-      const ts = Number(m.timestampMs || Date.now());
+      const sessRes = await db.query(
+        'SELECT course_code FROM sessions WHERE session_id = $1 LIMIT 1',
+        [sid]
+      );
+      if (sessRes.rows.length === 0) {
+        warnings.push(`Skipped manual mark ${roll}: session ${sid} missing`);
+        continue;
+      }
+      const enrolled = await isStudentEnrolledForCourse(sessRes.rows[0].course_code, roll);
+      if (!enrolled) {
+        warnings.push(`Skipped manual mark ${roll}: not enrolled in ${sessRes.rows[0].course_code}`);
+        continue;
+      }
+      const ts = Number(m.timestampMs || now);
       const slot = Math.floor(ts / 10000);
       await db.query(
         `INSERT INTO attendance_records (
@@ -2297,13 +2530,13 @@ app.post('/api/teacher/sync-offline', requireTeacherAuth, async (req, res) => {
            sync_delay_ms, ble_verified, trust_tier, flag_reason, signature_hex,
            ble_rssi, is_offline_sync
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         ON CONFLICT DO NOTHING`,
-        [sid, roll, slot, ts, Date.now(), 0, false, 'MANUAL_OVERRIDE', m.reason || 'OFFLINE_MANUAL_MARK', 'offline_manual', null, true]
-      ).catch(() => {});
+         ON CONFLICT (session_id, roll_no) DO NOTHING`,
+        [sid, roll, slot, ts, now, 0, false, 'MANUAL_OVERRIDE', m.reason || 'OFFLINE_MANUAL_MARK', 'offline_manual', null, true]
+      );
       counts.manualMarks++;
     }
 
-    res.json({ ok: true, synced: counts });
+    res.json({ ok: true, synced: counts, warnings });
   } catch (err) {
     console.error('Teacher offline sync error:', err);
     res.status(500).json({ error: 'SYNC_ERROR', message: err.message });
